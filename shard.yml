@@ -1,0 +1,17 @@
+name: querious-lsm
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Embedded pure-Crystal Write-Ahead Log (WAL) + Log-Structured Merge-Tree (LSM)
+  storage engine, SQL-queryable LsmTable, and durable LsmStateStore for Querious.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-engine:
+    github: querious-cr/engine
+    branch: main
