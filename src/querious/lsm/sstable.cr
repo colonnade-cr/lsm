@@ -1372,6 +1372,9 @@ module Querious
                 end
 
         count = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4]).to_i32
+        if count < 0 || count.to_i64 * 20_i64 > (bytes.size - 4).to_i64
+          raise IO::Error.new("Corrupted SSTable index entry count #{count} in #{@path}")
+        end
         offset = 4
         entries = Array(SSTable::IndexEntry).new(count)
         count.times do
@@ -1409,6 +1412,9 @@ module Querious
         end
 
         count = IO::ByteFormat::LittleEndian.decode(UInt32, payload[0, 4]).to_i32
+        if count < 0 || count.to_i64 * 16_i64 > (payload.size - 4).to_i64
+          raise IO::Error.new("Corrupted SSTable range tombstone count #{count} in #{@path}")
+        end
         offset = 4
         result = Array(RangeTombstone).new(count)
         count.times do
