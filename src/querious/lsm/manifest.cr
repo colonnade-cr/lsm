@@ -32,8 +32,8 @@ module Querious
     module Manifest
       MAGIC            = "QMAN".to_slice
       FORMAT_VERSION   = 1_u32
-      HEADER_SIZE      = 12
-      TRAILER_SIZE     =  4
+      HEADER_SIZE      =    12
+      TRAILER_SIZE     =     4
       CURRENT_FILENAME = "CURRENT"
       MANIFEST_PREFIX  = "MANIFEST-"
 

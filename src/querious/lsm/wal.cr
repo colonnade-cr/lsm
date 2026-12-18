@@ -68,8 +68,8 @@ module Querious
         end
       end
 
-      HEADER_SIZE    =      9      # op (1) + key_len (4) + val_len (4)
-      TRAILER_SIZE   =      4      # crc32 (4)
+      HEADER_SIZE    =           9 # op (1) + key_len (4) + val_len (4)
+      TRAILER_SIZE   =           4 # crc32 (4)
       MMAP_INIT_SIZE = 262_144_i64 # 256 KB initial mapping chunk
 
       getter path : String

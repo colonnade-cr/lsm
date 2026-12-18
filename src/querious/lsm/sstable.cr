@@ -94,16 +94,16 @@ module Querious
       FORMAT_VERSION_V1    = 1_u32
       FORMAT_VERSION_V2    = 2_u32
       FORMAT_VERSION       = FORMAT_VERSION_V2
-      HEADER_SIZE          =     8
-      V1_FOOTER_SIZE       =    40
-      V2_FOOTER_SIZE       =    64
+      HEADER_SIZE          =  8
+      V1_FOOTER_SIZE       = 40
+      V2_FOOTER_SIZE       = 64
       FOOTER_SIZE          = V2_FOOTER_SIZE
-      V1_ENTRY_HEADER_SIZE =     9 # flags (1) + key_len (4) + val_len (4)
-      V2_ENTRY_HEADER_SIZE =    17 # flags (1) + seq (8) + key_len (4) + val_len (4)
-      V2_BLOCK_HEADER_SIZE =     9 # compression (1) + uncompressed_size (4) + crc32 (4)
-      FLAG_VALUE           =  0_u8
-      FLAG_TOMBSTONE       =  1_u8
-      DEFAULT_BLOCK_SIZE   =  4096
+      V1_ENTRY_HEADER_SIZE =    9 # flags (1) + key_len (4) + val_len (4)
+      V2_ENTRY_HEADER_SIZE =   17 # flags (1) + seq (8) + key_len (4) + val_len (4)
+      V2_BLOCK_HEADER_SIZE =    9 # compression (1) + uncompressed_size (4) + crc32 (4)
+      FLAG_VALUE           = 0_u8
+      FLAG_TOMBSTONE       = 1_u8
+      DEFAULT_BLOCK_SIZE   = 4096
 
       @@next_cache_id = Atomic(UInt64).new(1_u64)
 

@@ -449,11 +449,11 @@ describe "LSM Production Hardening & RocksDB Parity" do
         engine1 = Querious::LSM::Engine.new(dir, memtable_limit: 64_i64 * 1024, fsync: true)
         batch1 = Querious::LSM::WriteBatch.new
         batch1.put("k1".to_slice, "1".to_slice)
-              .put("k2".to_slice, "2".to_slice)
-              .put("k3".to_slice, "3".to_slice)
-              .put("k4".to_slice, "4".to_slice)
-              .delete("k2".to_slice)
-              .delete_range("k3".to_slice, "k4".to_slice)
+          .put("k2".to_slice, "2".to_slice)
+          .put("k3".to_slice, "3".to_slice)
+          .put("k4".to_slice, "4".to_slice)
+          .delete("k2".to_slice)
+          .delete_range("k3".to_slice, "k4".to_slice)
         engine1.write(batch1)
 
         String.new(engine1.get("k1".to_slice).not_nil!).should eq("1")
@@ -464,7 +464,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
         # Write a second batch, then corrupt its tail in WAL (simulating crash mid-batch)
         batch2 = Querious::LSM::WriteBatch.new
         batch2.put("atomic_a".to_slice, "A".to_slice)
-              .put("atomic_b".to_slice, "B".to_slice)
+          .put("atomic_b".to_slice, "B".to_slice)
         engine1.write(batch2)
         # Simulate crash without flush: close WAL directly or corrupt last byte of wal.log
         wal_path = File.join(dir, Querious::LSM::Engine::WAL_FILENAME)

@@ -108,7 +108,7 @@ module Querious
     # MVCC version chains (when snapshots are active), and range tombstones
     # before flushing to an immutable `SSTable`.
     class MemTable
-      ENTRY_OVERHEAD = 32_i64
+      ENTRY_OVERHEAD =  32_i64
       SLAB_SIZE      = 262_144 # 256 KB reusable byte slabs
 
       getter byte_size : Int64 = 0_i64
@@ -1075,10 +1075,10 @@ module Querious
       WAL_FILENAME               = "wal.log"
       DEFAULT_MEMTABLE_LIMIT     = 4_i64 * 1024 * 1024
       DEFAULT_L0_COMPACTION_TRIG = 6
-      DEFAULT_LEVEL_BASE_BYTES    = 10_i64 * 1024 * 1024
-      DEFAULT_LEVEL_MULTIPLIER    = 10
-      DEFAULT_TARGET_FILE_SIZE    = 2_i64 * 1024 * 1024
-      DEFAULT_BLOCK_CACHE_BYTES   = BlockCache::DEFAULT_CAPACITY_BYTES
+      DEFAULT_LEVEL_BASE_BYTES   = 10_i64 * 1024 * 1024
+      DEFAULT_LEVEL_MULTIPLIER   = 10
+      DEFAULT_TARGET_FILE_SIZE   = 2_i64 * 1024 * 1024
+      DEFAULT_BLOCK_CACHE_BYTES  = BlockCache::DEFAULT_CAPACITY_BYTES
 
       private struct LevelTable
         getter id : UInt64
