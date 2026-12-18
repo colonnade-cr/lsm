@@ -6,50 +6,135 @@ module Querious
   module LSM
     # Mutable in-memory write buffer holding recent puts and tombstones before
     # flushing to an immutable `SSTable`.
+    #
+    # Uses a bump-allocated slab arena (reused across flushes) and a fast
+    # power-of-2 open-addressing index table with min/max key bounds tracking
+    # for zero-allocation puts and O(1) out-of-range lookup rejection.
     class MemTable
       ENTRY_OVERHEAD = 32_i64
+      SLAB_SIZE      = 262_144 # 256 KB reusable byte slabs
 
       getter byte_size : Int64 = 0_i64
 
-      @entries = {} of Bytes => Bytes?
+      @keys : Array(Bytes)
+      @vals : Array(Bytes?)
+      @hashes : Array(UInt64)
+      @buckets : Array(Int32)
+      @mask : Int32
+      @slabs : Array(Bytes)
+      @slab_idx : Int32 = 0
+      @slab_pos : Int32 = 0
+      @min_key : Bytes? = nil
+      @max_key : Bytes? = nil
+      @is_sorted : Bool = true
+
+      def initialize(initial_buckets : Int32 = 1024)
+        cap = 16
+        while cap < initial_buckets
+          cap <<= 1
+        end
+        @keys = Array(Bytes).new(256)
+        @vals = Array(Bytes?).new(256)
+        @hashes = Array(UInt64).new(256)
+        @buckets = Array(Int32).new(cap, 0)
+        @mask = cap - 1
+        @slabs = [Bytes.new(SLAB_SIZE)]
+      end
 
       def size : Int32
-        @entries.size
+        @keys.size
       end
 
       def empty? : Bool
-        @entries.empty?
+        @keys.empty?
       end
 
       def put(key : Bytes, value : Bytes) : Nil
-        if @entries.has_key?(key)
-          old_val = @entries[key]
-          @byte_size -= old_val ? old_val.size.to_i64 : 0_i64
-          @entries[key] = value
+        h = fast_hash(key)
+        slot, existing = find_slot(key, h)
+        if existing >= 0
+          old_val = @vals.to_unsafe[existing]
+          old_size = old_val ? old_val.size : 0
+          @byte_size -= old_size.to_i64
+          new_val = if old_val && value.size <= old_val.size
+                      if value.empty?
+                        Bytes.empty
+                      else
+                        value.copy_to(old_val)
+                        old_val[0, value.size]
+                      end
+                    else
+                      arena_copy(value)
+                    end
+          @vals.to_unsafe[existing] = new_val
           @byte_size += value.size.to_i64
         else
-          @entries[key] = value
+          key_copy = arena_copy(key)
+          val_copy = arena_copy(value)
+          insert_new(slot, h, key_copy, val_copy)
           @byte_size += key.size.to_i64 + value.size.to_i64 + ENTRY_OVERHEAD
         end
       end
 
       def delete(key : Bytes) : Nil
-        if @entries.has_key?(key)
-          old_val = @entries[key]
+        h = fast_hash(key)
+        slot, existing = find_slot(key, h)
+        if existing >= 0
+          old_val = @vals.to_unsafe[existing]
           @byte_size -= old_val ? old_val.size.to_i64 : 0_i64
-          @entries[key] = nil
+          @vals.to_unsafe[existing] = nil
         else
-          @entries[key] = nil
+          key_copy = arena_copy(key)
+          insert_new(slot, h, key_copy, nil)
           @byte_size += key.size.to_i64 + ENTRY_OVERHEAD
         end
       end
 
       # Returns `{found, value_or_nil_tombstone}`.
       def get(key : Bytes) : {Bool, Bytes?}
-        if @entries.has_key?(key)
-          {true, @entries[key]}
+        return {false, nil} if @keys.empty?
+        if mk = @min_key
+          return {false, nil} if LSM.compare_bytes(key, mk) < 0
+        end
+        if xk = @max_key
+          return {false, nil} if LSM.compare_bytes(key, xk) > 0
+        end
+
+        h = fast_hash(key)
+        _, idx = find_slot(key, h)
+        if idx >= 0
+          {true, @vals.to_unsafe[idx]}
         else
           {false, nil}
+        end
+      end
+
+      # Yields all entries in strictly ascending key order (zero copy & O(N) fast
+      # path when keys were inserted monotonically).
+      protected def each_sorted_entry(& : Bytes, Bytes? ->) : Nil
+        n = @keys.size
+        return if n == 0
+
+        if @is_sorted
+          kptr = @keys.to_unsafe
+          vptr = @vals.to_unsafe
+          i = 0
+          while i < n
+            yield kptr[i], vptr[i]
+            i += 1
+          end
+        else
+          order = Array(Int32).new(n) { |i| i }
+          kptr = @keys.to_unsafe
+          vptr = @vals.to_unsafe
+          order.sort! { |a, b| LSM.compare_bytes(kptr[a], kptr[b]) }
+          optr = order.to_unsafe
+          i = 0
+          while i < n
+            idx = optr[i]
+            yield kptr[idx], vptr[idx]
+            i += 1
+          end
         end
       end
 
@@ -61,8 +146,59 @@ module Querious
         end_key : Bytes? = nil,
         end_inclusive : Bool = false,
       ) : Array({Bytes, Bytes?})
-        result = Array({Bytes, Bytes?}).new(@entries.size)
-        @entries.each do |k, v|
+        n = @keys.size
+        return [] of {Bytes, Bytes?} if n == 0
+
+        if sk = start_key
+          if xk = @max_key
+            return [] of {Bytes, Bytes?} if LSM.compare_bytes(sk, xk) > 0
+          end
+        end
+        if ek = end_key
+          if mk = @min_key
+            cmp = LSM.compare_bytes(mk, ek)
+            return [] of {Bytes, Bytes?} if end_inclusive ? cmp > 0 : cmp >= 0
+          end
+        end
+
+        kptr = @keys.to_unsafe
+        vptr = @vals.to_unsafe
+
+        if @is_sorted
+          start_idx = 0
+          if sk = start_key
+            lo = 0
+            hi = n
+            while lo < hi
+              mid = lo + ((hi - lo) >> 1)
+              if LSM.compare_bytes(kptr[mid], sk) < 0
+                lo = mid + 1
+              else
+                hi = mid
+              end
+            end
+            start_idx = lo
+          end
+
+          result = [] of {Bytes, Bytes?}
+          i = start_idx
+          while i < n
+            k = kptr[i]
+            if ek = end_key
+              cmp = LSM.compare_bytes(k, ek)
+              break if end_inclusive ? cmp > 0 : cmp >= 0
+            end
+            result << {k, vptr[i]}
+            i += 1
+          end
+          return result
+        end
+
+        result = Array({Bytes, Bytes?}).new(n)
+        i = 0
+        while i < n
+          k = kptr[i]
+          i += 1
           if sk = start_key
             next if LSM.compare_bytes(k, sk) < 0
           end
@@ -70,15 +206,144 @@ module Querious
             cmp = LSM.compare_bytes(k, ek)
             next if end_inclusive ? cmp > 0 : cmp >= 0
           end
-          result << {k, v}
+          result << {k, vptr[i - 1]}
         end
         result.sort! { |a, b| LSM.compare_bytes(a[0], b[0]) }
         result
       end
 
       def clear : Nil
-        @entries.clear
+        @keys.clear
+        @vals.clear
+        @hashes.clear
+        @buckets.to_unsafe.clear(@buckets.size)
+        @slab_idx = 0
+        @slab_pos = 0
+        @min_key = nil
+        @max_key = nil
+        @is_sorted = true
         @byte_size = 0_i64
+      end
+
+      @[AlwaysInline]
+      private def insert_new(slot : Int32, h : UInt64, key_copy : Bytes, val_copy : Bytes?) : Nil
+        if @keys.empty?
+          @min_key = key_copy
+          @max_key = key_copy
+          @is_sorted = true
+        else
+          if @is_sorted && LSM.compare_bytes(key_copy, @keys.to_unsafe[@keys.size - 1]) <= 0
+            @is_sorted = false
+          end
+          if (mk = @min_key) && LSM.compare_bytes(key_copy, mk) < 0
+            @min_key = key_copy
+          end
+          if (xk = @max_key) && LSM.compare_bytes(key_copy, xk) > 0
+            @max_key = key_copy
+          end
+        end
+
+        new_idx = @keys.size
+        @keys << key_copy
+        @vals << val_copy
+        @hashes << h
+        @buckets.to_unsafe[slot] = new_idx + 1
+
+        if @keys.size * 10 >= @buckets.size * 6
+          rehash(@buckets.size << 1)
+        end
+      end
+
+      @[AlwaysInline]
+      private def find_slot(key : Bytes, h : UInt64) : {Int32, Int32}
+        bptr = @buckets.to_unsafe
+        hptr = @hashes.to_unsafe
+        kptr = @keys.to_unsafe
+        mask = @mask
+        klen = key.size
+        kbytes = key.to_unsafe
+        slot = (h & mask.to_u64).to_i32
+
+        loop do
+          entry = bptr[slot]
+          return {slot, -1} if entry == 0
+          idx = entry - 1
+          if hptr[idx] == h
+            ek = kptr[idx]
+            if ek.size == klen && (klen == 0 || ek.to_unsafe.memcmp(kbytes, klen) == 0)
+              return {slot, idx}
+            end
+          end
+          slot = (slot + 1) & mask
+        end
+      end
+
+      private def rehash(new_cap : Int32) : Nil
+        new_buckets = Array(Int32).new(new_cap, 0)
+        bptr = new_buckets.to_unsafe
+        hptr = @hashes.to_unsafe
+        mask = new_cap - 1
+        n = @keys.size
+        i = 0
+        while i < n
+          slot = (hptr[i] & mask.to_u64).to_i32
+          while bptr[slot] != 0
+            slot = (slot + 1) & mask
+          end
+          bptr[slot] = i + 1
+          i += 1
+        end
+        @buckets = new_buckets
+        @mask = mask
+      end
+
+      @[AlwaysInline]
+      private def arena_copy(src : Bytes) : Bytes
+        len = src.size
+        return Bytes.empty if len == 0
+
+        if len > SLAB_SIZE
+          dst = Bytes.new(len)
+          src.copy_to(dst)
+          return dst
+        end
+
+        slab = @slabs.to_unsafe[@slab_idx]
+        if @slab_pos + len > slab.size
+          @slab_idx += 1
+          if @slab_idx >= @slabs.size
+            @slabs << Bytes.new(SLAB_SIZE)
+          end
+          slab = @slabs.to_unsafe[@slab_idx]
+          @slab_pos = 0
+        end
+
+        ptr = slab.to_unsafe + @slab_pos
+        ptr.copy_from(src.to_unsafe, len)
+        @slab_pos += len
+        Slice.new(ptr, len)
+      end
+
+      @[AlwaysInline]
+      private def fast_hash(key : Bytes) : UInt64
+        ptr = key.to_unsafe
+        len = key.size
+        h = 0x9e3779b97f4a7c15_u64 ^ len.to_u64
+        i = 0
+        while i + 8 <= len
+          w = (ptr + i).as(Pointer(UInt64)).value
+          h = (h ^ w) &* 0xbf58476d1ce4e5b9_u64
+          h ^= h >> 31
+          i += 8
+        end
+        while i < len
+          h = (h ^ ptr[i].to_u64) &* 0x100000001b3_u64
+          i += 1
+        end
+        h ^= h >> 33
+        h &*= 0xff51afd7ed558ccd_u64
+        h ^= h >> 33
+        h
       end
     end
 
@@ -161,25 +426,20 @@ module Querious
       # Inserts or overwrites `key` with `value`, durably logging to WAL first.
       # Automatically flushes the MemTable to an SSTable when `memtable_limit` is reached.
       def put(key : Bytes, value : Bytes) : Nil
-        key_copy = copy_bytes(key)
-        val_copy = copy_bytes(value)
-
         @mutex.synchronize do
           ensure_open!
-          @wal.append_put(key_copy, val_copy)
-          @memtable.put(key_copy, val_copy)
+          @wal.append_unlocked(WriteAheadLog::Op::Put, key, value)
+          @memtable.put(key, value)
           flush_locked if @memtable.byte_size >= @memtable_limit
         end
       end
 
       # Writes a tombstone for `key`, durably logging to WAL first.
       def delete(key : Bytes) : Nil
-        key_copy = copy_bytes(key)
-
         @mutex.synchronize do
           ensure_open!
-          @wal.append_delete(key_copy)
-          @memtable.delete(key_copy)
+          @wal.append_unlocked(WriteAheadLog::Op::Delete, key, Bytes.empty)
+          @memtable.delete(key)
           flush_locked if @memtable.byte_size >= @memtable_limit
         end
       end
@@ -192,8 +452,22 @@ module Querious
           found, val = @memtable.get(key)
           return val ? copy_bytes(val) : nil if found
 
-          @sstables.each do |sst|
-            sst_found, sst_val = sst.get(key)
+          hashed = false
+          h1 = 0_u64
+          h2 = 0_u64
+
+          sst_ptr = @sstables.to_unsafe
+          sst_cnt = @sstables.size
+          i = 0
+          while i < sst_cnt
+            sst = sst_ptr[i]
+            i += 1
+            next unless sst.key_in_range?(key)
+            unless hashed
+              h1, h2 = BloomFilter.double_hash(key)
+              hashed = true
+            end
+            sst_found, sst_val = sst.get_with_hashes(key, h1, h2)
             return sst_val if sst_found
           end
 
@@ -218,7 +492,7 @@ module Querious
           sources << mem_entries unless mem_entries.empty?
 
           @sstables.each do |sst|
-            sst_entries = sst.scan(start_key, end_key, end_inclusive)
+            sst_entries = sst.scan_views(start_key, end_key, end_inclusive)
             sources << sst_entries unless sst_entries.empty?
           end
 
@@ -246,7 +520,7 @@ module Querious
 
           sources = Array(Array({Bytes, Bytes?})).new(@sstables.size)
           @sstables.each do |sst|
-            entries = sst.scan
+            entries = sst.scan_views
             sources << entries unless entries.empty?
           end
 
@@ -327,17 +601,16 @@ module Querious
       private def flush_locked : Nil
         return if @memtable.empty?
 
-        sorted = @memtable.sorted_entries
         sst_path = next_sst_path
         writer = SSTableWriter.new(
           sst_path,
-          expected_keys: sorted.size,
+          expected_keys: @memtable.size,
           block_size: @block_size,
           bits_per_key: @bits_per_key,
           fsync: @fsync,
         )
         begin
-          sorted.each { |k, v| writer.add(k, v) }
+          @memtable.each_sorted_entry { |k, v| writer.add(k, v) }
           writer.finish
         rescue ex
           writer.abort
@@ -348,7 +621,7 @@ module Querious
         @sstables.unshift(reader)
 
         # Durable SSTable is now on disk; safely clear MemTable and rotate WAL.
-        @wal.truncate
+        @wal.truncate_unlocked
         @memtable.clear
       end
 
@@ -356,6 +629,23 @@ module Querious
       # has highest precedence). Drops tombstones and older shadowed versions.
       private def merge_live_entries(sources : Array(Array({Bytes, Bytes?}))) : Array({Bytes, Bytes})
         return [] of {Bytes, Bytes} if sources.empty?
+
+        # Fast path when a single source covers the range.
+        if sources.size == 1
+          src = sources[0]
+          result = Array({Bytes, Bytes}).new(src.size)
+          sptr = src.to_unsafe
+          slen = src.size
+          i = 0
+          while i < slen
+            k, v = sptr[i]
+            if val = v
+              result << {copy_bytes(k), copy_bytes(val)}
+            end
+            i += 1
+          end
+          return result
+        end
 
         cursors = Array(Int32).new(sources.size, 0)
         result = [] of {Bytes, Bytes}

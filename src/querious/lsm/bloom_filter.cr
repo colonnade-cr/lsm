@@ -3,7 +3,7 @@ module Querious
     # Unsigned lexicographical byte-slice comparison (equivalent to C `memcmp`).
     @[AlwaysInline]
     def self.compare_bytes(a : Bytes, b : Bytes) : Int32
-      min_len = Math.min(a.size, b.size)
+      min_len = a.size < b.size ? a.size : b.size
       if min_len > 0
         cmp = a.to_unsafe.memcmp(b.to_unsafe, min_len)
         return cmp < 0 ? -1 : 1 if cmp != 0
@@ -47,24 +47,38 @@ module Querious
 
       # Adds a key to the filter.
       def add(key : Bytes) : Nil
-        h1, h2 = double_hash(key)
-        m = @num_bits.to_u64
-        i = 0_u64
-        while i < @num_hashes
-          bit_idx = ((h1 &+ i &* h2) % m).to_i32
-          @bits[bit_idx >> 3] |= (1_u8 << (bit_idx & 7))
+        h1, h2 = BloomFilter.double_hash(key)
+        ptr = @bits.to_unsafe
+        m = @num_bits.to_u128
+        h = h1
+        i = 0
+        k = @num_hashes
+        while i < k
+          bit_idx = ((h.to_u128 &* m) >> 64).to_i32
+          ptr[bit_idx >> 3] |= (1_u8 << (bit_idx & 7))
+          h &+= h2
           i += 1
         end
       end
 
       # Returns `false` if `key` is definitely absent; `true` if it may be present.
       def might_contain?(key : Bytes) : Bool
-        h1, h2 = double_hash(key)
-        m = @num_bits.to_u64
-        i = 0_u64
-        while i < @num_hashes
-          bit_idx = ((h1 &+ i &* h2) % m).to_i32
-          return false if (@bits[bit_idx >> 3] & (1_u8 << (bit_idx & 7))) == 0_u8
+        h1, h2 = BloomFilter.double_hash(key)
+        might_contain_hashes?(h1, h2)
+      end
+
+      # Zero-allocation probe using precomputed `(h1, h2)` hashes from `BloomFilter.double_hash`.
+      @[AlwaysInline]
+      def might_contain_hashes?(h1 : UInt64, h2 : UInt64) : Bool
+        ptr = @bits.to_unsafe
+        m = @num_bits.to_u128
+        h = h1
+        i = 0
+        k = @num_hashes
+        while i < k
+          bit_idx = ((h.to_u128 &* m) >> 64).to_i32
+          return false if (ptr[bit_idx >> 3] & (1_u8 << (bit_idx & 7))) == 0_u8
+          h &+= h2
           i += 1
         end
         true
@@ -106,7 +120,7 @@ module Querious
       # - `h1`: 64-bit FNV-1a finalized with SplitMix64 avalanche
       # - `h2`: 64-bit Murmur-style mix finalized with MurmurHash3 fmix64 (forced odd)
       @[AlwaysInline]
-      private def double_hash(key : Bytes) : {UInt64, UInt64}
+      def self.double_hash(key : Bytes) : {UInt64, UInt64}
         ptr = key.to_unsafe
         len = key.size
 

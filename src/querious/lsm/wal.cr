@@ -1,4 +1,7 @@
 require "digest/crc32"
+{% if flag?(:unix) %}
+  require "c/sys/mman"
+{% end %}
 
 module Querious
   module LSM
@@ -16,6 +19,11 @@ module Querious
     #
     # Crash recovery (`#replay`) validates every record's framing and CRC32 and
     # stops gracefully at any torn or corrupted tail record.
+    #
+    # On Unix systems, writes directly into a `MAP_SHARED` memory-mapped region
+    # (zero-sentinel terminated) so every appended record immediately reaches the
+    # OS kernel page cache without per-record `write(2)` syscall overhead, while
+    # cleanly truncating to the exact logical byte length on `#close`.
     class WriteAheadLog
       enum Op : UInt8
         Put    = 1
@@ -39,8 +47,9 @@ module Querious
         end
       end
 
-      HEADER_SIZE  = 9 # op (1) + key_len (4) + val_len (4)
-      TRAILER_SIZE = 4 # crc32 (4)
+      HEADER_SIZE    =      9 # op (1) + key_len (4) + val_len (4)
+      TRAILER_SIZE   =      4 # crc32 (4)
+      MMAP_INIT_SIZE = 262_144_i64 # 256 KB initial mapping chunk
 
       getter path : String
       getter? fsync : Bool
@@ -48,12 +57,22 @@ module Querious
 
       @file : File
       @mutex = Mutex.new
+      @write_buf : Bytes = Bytes.new(4096)
+      @write_pos : Int64 = 0_i64
+      @mmap_ptr : Pointer(UInt8) = Pointer(UInt8).null
+      @mmap_size : Int64 = 0_i64
 
       def initialize(@path : String, @fsync : Bool = false)
         parent = File.dirname(@path)
         Dir.mkdir_p(parent) unless parent.empty? || Dir.exists?(parent)
         @file = File.open(@path, "a+")
-        @file.seek(0, IO::Seek::End)
+        @file.sync = true
+        @write_pos = @file.size.to_i64
+        @file.seek(@write_pos, IO::Seek::Set)
+      end
+
+      def finalize : Nil
+        unmap_only!
       end
 
       # Appends a `Put` record to the WAL.
@@ -69,26 +88,87 @@ module Querious
       # Appends a framed, CRC32-checksummed record to the WAL in a single write.
       def append(op : Op, key : Bytes, value : Bytes = Bytes.empty) : Nil
         @mutex.synchronize do
-          raise IO::Error.new("WriteAheadLog is closed") if @closed
-
-          val_slice = op.delete? ? Bytes.empty : value
-          payload_len = HEADER_SIZE + key.size + val_slice.size
-          record = Bytes.new(payload_len + TRAILER_SIZE)
-
-          record[0] = op.value
-          IO::ByteFormat::LittleEndian.encode(key.size.to_u32, record[1, 4])
-          IO::ByteFormat::LittleEndian.encode(val_slice.size.to_u32, record[5, 4])
-          key.copy_to(record + HEADER_SIZE) unless key.empty?
-          val_slice.copy_to(record + HEADER_SIZE + key.size) unless val_slice.empty?
-
-          crc = Digest::CRC32.checksum(record[0, payload_len])
-          IO::ByteFormat::LittleEndian.encode(crc, record[payload_len, TRAILER_SIZE])
-
-          @file.seek(0, IO::Seek::End)
-          @file.write(record)
-          @file.flush
-          @file.fsync if @fsync
+          append_unlocked(op, key, value)
         end
+      end
+
+      # Unlocked append for callers (such as `LSM::Engine`) that already hold an external lock.
+      protected def append_unlocked(op : Op, key : Bytes, value : Bytes = Bytes.empty) : Nil
+        raise IO::Error.new("WriteAheadLog is closed") if @closed
+
+        val_slice = op.delete? ? Bytes.empty : value
+        payload_len = HEADER_SIZE + key.size + val_slice.size
+        total_len = payload_len + TRAILER_SIZE
+
+        {% if flag?(:unix) %}
+          # Keep 1 trailing zero byte as EOF sentinel (`op = 0`) after the record.
+          needed = @write_pos + total_len.to_i64 + 1_i64
+          if @mmap_ptr.null? || needed > @mmap_size
+            grow_mmap(needed)
+          end
+
+          unless @mmap_ptr.null?
+            ptr = @mmap_ptr + @write_pos
+            ptr[0] = op.value
+            {% if flag?(:big_endian) %}
+              IO::ByteFormat::LittleEndian.encode(key.size.to_u32, Slice.new(ptr + 1, 4))
+              IO::ByteFormat::LittleEndian.encode(val_slice.size.to_u32, Slice.new(ptr + 5, 4))
+            {% else %}
+              (ptr + 1).as(Pointer(UInt32)).value = key.size.to_u32
+              (ptr + 5).as(Pointer(UInt32)).value = val_slice.size.to_u32
+            {% end %}
+
+            (ptr + HEADER_SIZE).copy_from(key.to_unsafe, key.size) unless key.empty?
+            (ptr + HEADER_SIZE + key.size).copy_from(val_slice.to_unsafe, val_slice.size) unless val_slice.empty?
+
+            crc = Digest::CRC32.checksum(Slice.new(ptr, payload_len))
+            {% if flag?(:big_endian) %}
+              IO::ByteFormat::LittleEndian.encode(crc, Slice.new(ptr + payload_len, TRAILER_SIZE))
+            {% else %}
+              (ptr + payload_len).as(Pointer(UInt32)).value = crc
+            {% end %}
+
+            # Write EOF sentinel byte so crash recovery stops cleanly right after this record
+            ptr[total_len] = 0_u8
+            @write_pos += total_len.to_i64
+
+            if @fsync
+              @file.fsync
+            end
+            return
+          end
+        {% end %}
+
+        # Fallback path when mmap is unavailable
+        if total_len > @write_buf.size
+          new_cap = @write_buf.size * 2
+          new_cap = total_len if new_cap < total_len
+          @write_buf = Bytes.new(new_cap)
+        end
+
+        ptr = @write_buf.to_unsafe
+        ptr[0] = op.value
+        {% if flag?(:big_endian) %}
+          IO::ByteFormat::LittleEndian.encode(key.size.to_u32, @write_buf[1, 4])
+          IO::ByteFormat::LittleEndian.encode(val_slice.size.to_u32, @write_buf[5, 4])
+        {% else %}
+          (ptr + 1).as(Pointer(UInt32)).value = key.size.to_u32
+          (ptr + 5).as(Pointer(UInt32)).value = val_slice.size.to_u32
+        {% end %}
+
+        (ptr + HEADER_SIZE).copy_from(key.to_unsafe, key.size) unless key.empty?
+        (ptr + HEADER_SIZE + key.size).copy_from(val_slice.to_unsafe, val_slice.size) unless val_slice.empty?
+
+        crc = Digest::CRC32.checksum(Slice.new(ptr, payload_len))
+        {% if flag?(:big_endian) %}
+          IO::ByteFormat::LittleEndian.encode(crc, @write_buf[payload_len, TRAILER_SIZE])
+        {% else %}
+          (ptr + payload_len).as(Pointer(UInt32)).value = crc
+        {% end %}
+
+        @file.write(Slice.new(ptr, total_len))
+        @write_pos += total_len.to_i64
+        @file.fsync if @fsync
       end
 
       # Flushes and fsyncs the underlying WAL file.
@@ -100,35 +180,91 @@ module Querious
         end
       end
 
-      # Returns the current WAL file size in bytes.
+      # Returns the current WAL logical size in bytes.
       def size : Int64
         @mutex.synchronize do
           return 0_i64 if @closed
-          @file.flush
-          @file.size.to_i64
+          @write_pos
         end
       end
 
       # Truncates the WAL to zero bytes (called after a durable MemTable flush).
       def truncate : Nil
         @mutex.synchronize do
-          raise IO::Error.new("WriteAheadLog is closed") if @closed
-          @file.flush
+          truncate_unlocked
+        end
+      end
+
+      protected def truncate_unlocked : Nil
+        raise IO::Error.new("WriteAheadLog is closed") if @closed
+        if !@mmap_ptr.null?
+          # Zero the first byte (EOF sentinel) before resetting write cursor so
+          # any crash immediately after truncate replays 0 records without munmap/remap.
+          @mmap_ptr[0] = 0_u8
+          @write_pos = 0_i64
+          @file.fsync if @fsync
+        else
           @file.truncate(0)
           @file.seek(0, IO::Seek::Set)
+          @write_pos = 0_i64
           @file.fsync if @fsync
         end
       end
 
-      # Closes the WAL idempotently.
+      # Closes the WAL idempotently, truncating any pre-extended mmap tail to
+      # the exact logical `@write_pos`.
       def close : Nil
         @mutex.synchronize do
           return if @closed
+          @closed = true
+          was_mapped = !@mmap_ptr.null?
+          unmap_only!
+          if was_mapped
+            @file.truncate(@write_pos)
+          end
           @file.flush
           @file.fsync if @fsync
           @file.close
-          @closed = true
         end
+      end
+
+      private def grow_mmap(needed : Int64) : Nil
+        {% if flag?(:unix) %}
+          new_size = @mmap_size == 0_i64 ? MMAP_INIT_SIZE : @mmap_size * 2_i64
+          while new_size < needed
+            new_size *= 2_i64
+          end
+
+          unmap_only!
+          @file.truncate(new_size)
+          mapped = LibC.mmap(
+            Pointer(Void).null,
+            new_size.to_u64,
+            LibC::PROT_READ | LibC::PROT_WRITE,
+            LibC::MAP_SHARED,
+            @file.fd,
+            0,
+          )
+          if mapped != LibC::MAP_FAILED
+            @mmap_ptr = mapped.as(Pointer(UInt8))
+            @mmap_size = new_size
+            @mmap_ptr[@write_pos] = 0_u8 if @write_pos < new_size
+          else
+            # Fallback to file I/O: restore exact file size
+            @file.truncate(@write_pos)
+            @file.seek(@write_pos, IO::Seek::Set)
+          end
+        {% end %}
+      end
+
+      private def unmap_only! : Nil
+        {% if flag?(:unix) %}
+          unless @mmap_ptr.null?
+            LibC.munmap(@mmap_ptr.as(Pointer(Void)), @mmap_size.to_u64)
+            @mmap_ptr = Pointer(UInt8).null
+            @mmap_size = 0_i64
+          end
+        {% end %}
       end
 
       # Replays all valid records from `path`, stopping gracefully at any torn or
