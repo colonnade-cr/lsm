@@ -1,6 +1,17 @@
 require "digest/crc32"
 {% if flag?(:unix) %}
   require "c/sys/mman"
+  require "c/unistd"
+
+  lib LibC
+    {% if flag?(:darwin) || flag?(:freebsd) || flag?(:openbsd) || flag?(:netbsd) %}
+      MS_SYNC = 0x0010
+    {% else %}
+      MS_SYNC = 4
+    {% end %}
+    fun msync(addr : Void*, len : SizeT, flags : Int) : Int
+    fun getpagesize : Int
+  end
 {% end %}
 
 module Querious
@@ -9,7 +20,7 @@ module Querious
     #
     # On-disk record layout (little-endian):
     # ```
-    # [op : UInt8 (Put=1 | Delete=2)]
+    # [op : UInt8 (Put=1 | Delete=2 | DeleteRange=3 | Batch=4)]
     # [key_len : UInt32]
     # [val_len : UInt32]
     # [key : Bytes[key_len]]
@@ -21,13 +32,15 @@ module Querious
     # stops gracefully at any torn or corrupted tail record.
     #
     # On Unix systems, writes directly into a `MAP_SHARED` memory-mapped region
-    # (zero-sentinel terminated) so every appended record immediately reaches the
-    # OS kernel page cache without per-record `write(2)` syscall overhead, while
-    # cleanly truncating to the exact logical byte length on `#close`.
+    # (zero-sentinel terminated), flushing dirty mapped pages with page-aligned
+    # `msync(MS_SYNC)` before `fsync(2)` when durable sync is requested, and
+    # cleanly truncating the file on reset (`#truncate`) and `#close`.
     class WriteAheadLog
       enum Op : UInt8
-        Put    = 1
-        Delete = 2
+        Put         = 1
+        Delete      = 2
+        DeleteRange = 3
+        Batch       = 4
       end
 
       struct Entry
@@ -45,10 +58,18 @@ module Querious
         def delete? : Bool
           @op.delete?
         end
+
+        def delete_range? : Bool
+          @op.delete_range?
+        end
+
+        def batch? : Bool
+          @op.batch?
+        end
       end
 
-      HEADER_SIZE    =      9 # op (1) + key_len (4) + val_len (4)
-      TRAILER_SIZE   =      4 # crc32 (4)
+      HEADER_SIZE    =      9      # op (1) + key_len (4) + val_len (4)
+      TRAILER_SIZE   =      4      # crc32 (4)
       MMAP_INIT_SIZE = 262_144_i64 # 256 KB initial mapping chunk
 
       getter path : String
@@ -61,6 +82,7 @@ module Querious
       @write_pos : Int64 = 0_i64
       @mmap_ptr : Pointer(UInt8) = Pointer(UInt8).null
       @mmap_size : Int64 = 0_i64
+      @page_size : Int64 = 4096_i64
 
       def initialize(@path : String, @fsync : Bool = false)
         parent = File.dirname(@path)
@@ -69,6 +91,10 @@ module Querious
         @file.sync = true
         @write_pos = @file.size.to_i64
         @file.seek(@write_pos, IO::Seek::Set)
+        {% if flag?(:unix) %}
+          ps = LibC.getpagesize.to_i64
+          @page_size = ps if ps > 0
+        {% end %}
       end
 
       def finalize : Nil
@@ -83,6 +109,16 @@ module Querious
       # Appends a `Delete` (tombstone) record to the WAL.
       def append_delete(key : Bytes) : Nil
         append(Op::Delete, key, Bytes.empty)
+      end
+
+      # Appends a `DeleteRange` (`[start_key, end_key)`) tombstone record to the WAL.
+      def append_delete_range(start_key : Bytes, end_key : Bytes) : Nil
+        append(Op::DeleteRange, start_key, end_key)
+      end
+
+      # Appends an atomic `Batch` payload record to the WAL.
+      def append_batch(payload : Bytes) : Nil
+        append(Op::Batch, Bytes.empty, payload)
       end
 
       # Appends a framed, CRC32-checksummed record to the WAL in a single write.
@@ -108,7 +144,8 @@ module Querious
           end
 
           unless @mmap_ptr.null?
-            ptr = @mmap_ptr + @write_pos
+            start_offset = @write_pos
+            ptr = @mmap_ptr + start_offset
             ptr[0] = op.value
             {% if flag?(:big_endian) %}
               IO::ByteFormat::LittleEndian.encode(key.size.to_u32, Slice.new(ptr + 1, 4))
@@ -133,6 +170,7 @@ module Querious
             @write_pos += total_len.to_i64
 
             if @fsync
+              msync_range!(start_offset, total_len.to_i64 + 1_i64)
               @file.fsync
             end
             return
@@ -171,10 +209,11 @@ module Querious
         @file.fsync if @fsync
       end
 
-      # Flushes and fsyncs the underlying WAL file.
+      # Flushes mapped pages (`msync(MS_SYNC)`) and fsyncs the underlying WAL file.
       def sync : Nil
         @mutex.synchronize do
           return if @closed
+          msync_all!
           @file.flush
           @file.fsync
         end
@@ -188,7 +227,7 @@ module Querious
         end
       end
 
-      # Truncates the WAL to zero bytes (called after a durable MemTable flush).
+      # Truncates and zeros the WAL to zero bytes (called after a durable MemTable flush).
       def truncate : Nil
         @mutex.synchronize do
           truncate_unlocked
@@ -197,27 +236,27 @@ module Querious
 
       protected def truncate_unlocked : Nil
         raise IO::Error.new("WriteAheadLog is closed") if @closed
-        if !@mmap_ptr.null?
-          # Zero the first byte (EOF sentinel) before resetting write cursor so
-          # any crash immediately after truncate replays 0 records without munmap/remap.
+        unless @mmap_ptr.null?
+          # Zero sentinel, msync, unmap, and truly truncate the underlying file to 0
+          # so no stale bytes remain on disk after reset.
           @mmap_ptr[0] = 0_u8
-          @write_pos = 0_i64
-          @file.fsync if @fsync
-        else
-          @file.truncate(0)
-          @file.seek(0, IO::Seek::Set)
-          @write_pos = 0_i64
-          @file.fsync if @fsync
+          msync_range!(0_i64, 1_i64) if @fsync
+          unmap_only!
         end
+        @file.truncate(0)
+        @file.seek(0, IO::Seek::Set)
+        @write_pos = 0_i64
+        @file.fsync if @fsync
       end
 
-      # Closes the WAL idempotently, truncating any pre-extended mmap tail to
-      # the exact logical `@write_pos`.
+      # Closes the WAL idempotently, msyncing and truncating any pre-extended mmap
+      # tail to the exact logical `@write_pos`.
       def close : Nil
         @mutex.synchronize do
           return if @closed
           @closed = true
           was_mapped = !@mmap_ptr.null?
+          msync_all! if was_mapped && @fsync
           unmap_only!
           if was_mapped
             @file.truncate(@write_pos)
@@ -228,6 +267,26 @@ module Querious
         end
       end
 
+      private def msync_range!(offset : Int64, length : Int64) : Nil
+        {% if flag?(:unix) %}
+          return if @mmap_ptr.null? || length <= 0_i64
+          aligned_start = (offset // @page_size) * @page_size
+          end_pos = Math.min(offset + length, @mmap_size)
+          sync_len = end_pos - aligned_start
+          return if sync_len <= 0_i64
+          LibC.msync((@mmap_ptr + aligned_start).as(Void*), sync_len.to_u64, LibC::MS_SYNC)
+        {% end %}
+      end
+
+      private def msync_all! : Nil
+        {% if flag?(:unix) %}
+          return if @mmap_ptr.null?
+          len = Math.min(@write_pos + 1_i64, @mmap_size)
+          return if len <= 0_i64
+          LibC.msync(@mmap_ptr.as(Void*), len.to_u64, LibC::MS_SYNC)
+        {% end %}
+      end
+
       private def grow_mmap(needed : Int64) : Nil
         {% if flag?(:unix) %}
           new_size = @mmap_size == 0_i64 ? MMAP_INIT_SIZE : @mmap_size * 2_i64
@@ -235,6 +294,7 @@ module Querious
             new_size *= 2_i64
           end
 
+          msync_all! if !@mmap_ptr.null? && @fsync
           unmap_only!
           @file.truncate(new_size)
           mapped = LibC.mmap(
@@ -294,6 +354,7 @@ module Querious
             key_len = IO::ByteFormat::LittleEndian.decode(UInt32, header[1, 4]).to_i64
             val_len = IO::ByteFormat::LittleEndian.decode(UInt32, header[5, 4]).to_i64
             break if op.delete? && val_len != 0_i64
+            break if op.batch? && key_len != 0_i64
 
             record_total = HEADER_SIZE.to_i64 + key_len + val_len + TRAILER_SIZE.to_i64
             break if record_total > remaining

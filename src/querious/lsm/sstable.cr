@@ -3,56 +3,138 @@ require "digest/crc32"
   require "c/sys/mman"
 {% end %}
 require "./bloom_filter"
+require "./block_cache"
+require "./manifest"
+
+@[Link("zstd", pkg_config: "libzstd")]
+lib LibLsmZstd
+  fun compress = ZSTD_compress(dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT, level : LibC::Int) : LibC::SizeT
+  fun decompress = ZSTD_decompress(dst : Void*, dst_capacity : LibC::SizeT, src : Void*, src_size : LibC::SizeT) : LibC::SizeT
+  fun compress_bound = ZSTD_compressBound(src_size : LibC::SizeT) : LibC::SizeT
+  fun is_error = ZSTD_isError(code : LibC::SizeT) : LibC::UInt
+  fun get_error_name = ZSTD_getErrorName(code : LibC::SizeT) : LibC::Char*
+end
 
 module Querious
   module LSM
+    # Block compression codec for SSTable v2 data blocks.
+    enum Compression : UInt8
+      None = 0
+      Zstd = 1
+    end
+
+    # Half-open range tombstone `[start_key, end_key)` deleting all versions of
+    # keys in `[start_key, end_key)` with `entry_seq <= seq`.
+    struct RangeTombstone
+      getter start_key : Bytes
+      getter end_key : Bytes
+      getter seq : UInt64
+
+      def initialize(@start_key : Bytes, @end_key : Bytes, @seq : UInt64)
+      end
+
+      @[AlwaysInline]
+      def covers?(key : Bytes, entry_seq : UInt64 = 0_u64, read_seq : UInt64 = UInt64::MAX) : Bool
+        return false if @seq > read_seq
+        return false if @seq < entry_seq
+        LSM.compare_bytes(key, @start_key) >= 0 && LSM.compare_bytes(key, @end_key) < 0
+      end
+
+      @[AlwaysInline]
+      def overlaps_range?(min_key : Bytes, max_key : Bytes) : Bool
+        return false if min_key.empty? && max_key.empty?
+        LSM.compare_bytes(@start_key, max_key) <= 0 && LSM.compare_bytes(@end_key, min_key) > 0
+      end
+    end
+
     # Immutable sorted on-disk Sorted String Table (SSTable) with sparse block
-    # indexing, embedded `BloomFilter`, tombstone flags, and checksummed footer.
+    # indexing, embedded `BloomFilter`, MVCC sequence numbers, range tombstones,
+    # per-block IEEE CRC32 checksums, optional Zstd block compression, and
+    # backward-compatible v1 reader support.
     #
-    # On-disk format (little-endian):
+    # On-disk v2 format (little-endian):
     # ```
     # [Header] (8 bytes)
     #   magic:   "QSSM" (4 bytes)
-    #   version: UInt32 (1)
+    #   version: UInt32 (2)
     #
     # [Data Blocks]
-    #   Repeated blocks of sorted entries:
+    #   Each block:
+    #     compression:       UInt8  (0 = None, 1 = Zstd)
+    #     uncompressed_size: UInt32
+    #     crc32:             UInt32 (CRC32 over compression + uncompressed_size + payload)
+    #     payload:           Bytes (raw or Zstd-compressed entries)
+    #   Each entry inside uncompressed payload:
     #     flags:   UInt8  (0 = Value, 1 = Tombstone)
+    #     seq:     UInt64
     #     key_len: UInt32
     #     val_len: UInt32 (0 for Tombstone)
     #     key:     Bytes[key_len]
     #     val:     Bytes[val_len]
     #
-    # [Sparse Block Index] (at index_offset)
-    #   block_count: UInt32
-    #   For each block:
-    #     key_len:      UInt32
-    #     first_key:    Bytes[key_len]
-    #     block_offset: UInt64
-    #     block_size:   UInt32
-    #     entry_count:  UInt32
+    # [Sparse Block Index] (at index_offset, trailing 4-byte CRC32)
+    # [Bloom Filter]       (at bloom_offset, trailing 4-byte CRC32)
+    # [Range Tombstones]   (at range_del_offset, trailing 4-byte CRC32, omitted if empty)
     #
-    # [Bloom Filter] (at bloom_offset)
-    #   Serialized BloomFilter bytes
-    #
-    # [Footer] (40 bytes at EOF)
-    #   index_offset: UInt64 (8)
-    #   index_size:   UInt32 (4)
-    #   bloom_offset: UInt64 (8)
-    #   bloom_size:   UInt32 (4)
-    #   entry_count:  UInt64 (8)
-    #   crc32:        UInt32 (4)  # CRC32 of first 32 bytes of footer
-    #   magic:        "QSSM" (4)
+    # [Footer] (64 bytes at EOF for v2; 40 bytes for v1)
+    #   index_offset:     UInt64 (8)
+    #   index_size:       UInt32 (4)
+    #   bloom_offset:     UInt64 (8)
+    #   bloom_size:       UInt32 (4)
+    #   range_del_offset: UInt64 (8)
+    #   range_del_size:   UInt32 (4)
+    #   entry_count:      UInt64 (8)
+    #   max_seq:          UInt64 (8)
+    #   reserved:         UInt32 (4)
+    #   crc32:            UInt32 (4)
+    #   magic:            "QSSM" (4)
     # ```
     module SSTable
-      MAGIC              = "QSSM".to_slice
-      FORMAT_VERSION     = 1_u32
-      HEADER_SIZE        =     8
-      FOOTER_SIZE        =    40
-      ENTRY_HEADER_SIZE  =     9 # flags (1) + key_len (4) + val_len (4)
-      FLAG_VALUE         =  0_u8
-      FLAG_TOMBSTONE     =  1_u8
-      DEFAULT_BLOCK_SIZE =  4096
+      MAGIC                = "QSSM".to_slice
+      FORMAT_VERSION_V1    = 1_u32
+      FORMAT_VERSION_V2    = 2_u32
+      FORMAT_VERSION       = FORMAT_VERSION_V2
+      HEADER_SIZE          =     8
+      V1_FOOTER_SIZE       =    40
+      V2_FOOTER_SIZE       =    64
+      FOOTER_SIZE          = V2_FOOTER_SIZE
+      V1_ENTRY_HEADER_SIZE =     9 # flags (1) + key_len (4) + val_len (4)
+      V2_ENTRY_HEADER_SIZE =    17 # flags (1) + seq (8) + key_len (4) + val_len (4)
+      V2_BLOCK_HEADER_SIZE =     9 # compression (1) + uncompressed_size (4) + crc32 (4)
+      FLAG_VALUE           =  0_u8
+      FLAG_TOMBSTONE       =  1_u8
+      DEFAULT_BLOCK_SIZE   =  4096
+
+      @@next_cache_id = Atomic(UInt64).new(1_u64)
+
+      def self.allocate_cache_id : UInt64
+        @@next_cache_id.add(1_u64)
+      end
+
+      def self.compress_zstd(src : Bytes, level : Int32 = 3) : Bytes
+        return Bytes.empty if src.empty?
+        bound = LibLsmZstd.compress_bound(src.size.to_u64)
+        dst = Bytes.new(bound.to_i32)
+        res = LibLsmZstd.compress(dst.to_unsafe.as(Void*), bound, src.to_unsafe.as(Void*), src.size.to_u64, level)
+        if LibLsmZstd.is_error(res) != 0_u32
+          raise IO::Error.new("Zstd compression failed: #{String.new(LibLsmZstd.get_error_name(res))}")
+        end
+        dst[0, res.to_i32]
+      end
+
+      def self.decompress_zstd(src : Bytes, uncompressed_size : Int32) : Bytes
+        return Bytes.empty if uncompressed_size == 0
+        raise IO::Error.new("Invalid uncompressed block size: #{uncompressed_size}") if uncompressed_size < 0
+        dst = Bytes.new(uncompressed_size)
+        res = LibLsmZstd.decompress(dst.to_unsafe.as(Void*), uncompressed_size.to_u64, src.to_unsafe.as(Void*), src.size.to_u64)
+        if LibLsmZstd.is_error(res) != 0_u32
+          raise IO::Error.new("Zstd decompression failed: #{String.new(LibLsmZstd.get_error_name(res))}")
+        end
+        unless res.to_i32 == uncompressed_size
+          raise IO::Error.new("Zstd decompressed size mismatch: expected #{uncompressed_size}, got #{res}")
+        end
+        dst
+      end
 
       struct IndexEntry
         getter first_key : Bytes
@@ -68,27 +150,47 @@ module Querious
         )
         end
       end
+
+      struct EntryView
+        getter key : Bytes
+        getter value : Bytes?
+        getter seq : UInt64
+
+        def initialize(@key : Bytes, @value : Bytes?, @seq : UInt64 = 0_u64)
+        end
+
+        def tombstone? : Bool
+          @value.nil?
+        end
+      end
     end
 
     # Streams sorted key-value / tombstone entries to a temporary file, builds
-    # the sparse block index and `BloomFilter`, writes the checksummed footer,
-    # and atomically renames into place on `#finish`.
+    # per-block checksummed (and optionally Zstd-compressed) data blocks,
+    # sparse block index, `BloomFilter`, and range tombstone block, writes the
+    # checksummed v2 footer, atomically renames into place, and fsyncs the parent
+    # directory on `#finish`.
     class SSTableWriter
       getter path : String
       getter entry_count : UInt64 = 0_u64
+      getter max_seq : UInt64 = 0_u64
+      getter compression : Compression
 
       @tmp_path : String
       @block_size : Int32
       @fsync : Bool
+      @zstd_level : Int32
       @file : File
       @bloom : BloomFilter
       @index = [] of SSTable::IndexEntry
+      @range_tombstones = [] of RangeTombstone
       @block_buf : Bytes
       @block_pos : Int32 = 0
       @block_first_key : Bytes? = nil
       @block_entry_count = 0_u32
       @last_key_buf = Bytes.new(256)
       @last_key_len = -1
+      @last_seq : UInt64 = 0_u64
       @bytes_written = 0_u64
       @finished = false
 
@@ -98,6 +200,8 @@ module Querious
         @block_size : Int32 = SSTable::DEFAULT_BLOCK_SIZE,
         bits_per_key : Int32 = BloomFilter::DEFAULT_BITS_PER_KEY,
         @fsync : Bool = false,
+        @compression : Compression = Compression::None,
+        @zstd_level : Int32 = 3,
       )
         raise ArgumentError.new("block_size must be >= 64, got #{@block_size}") if @block_size < 64
         parent = File.dirname(@path)
@@ -112,7 +216,7 @@ module Querious
         begin
           header = uninitialized UInt8[SSTable::HEADER_SIZE]
           SSTable::MAGIC.copy_to(header.to_slice)
-          IO::ByteFormat::LittleEndian.encode(SSTable::FORMAT_VERSION, header.to_slice[4, 4])
+          IO::ByteFormat::LittleEndian.encode(SSTable::FORMAT_VERSION_V2, header.to_slice[4, 4])
           @file.write(header.to_slice)
           @bytes_written = SSTable::HEADER_SIZE.to_u64
         rescue ex
@@ -122,15 +226,29 @@ module Querious
       end
 
       # Appends a sorted entry (`value == nil` writes a tombstone).
-      # Keys must be added in strictly ascending lexicographical byte order.
-      def add(key : Bytes, value : Bytes?) : Nil
+      # Keys must be added in ascending user-key order; duplicate user keys are
+      # permitted only with strictly descending non-zero MVCC sequence numbers.
+      def add(key : Bytes, value : Bytes?, seq : UInt64 = 0_u64) : Nil
         raise IO::Error.new("SSTableWriter already finished") if @finished
 
+        same_key = false
         if @last_key_len >= 0
           prev = Slice.new(@last_key_buf.to_unsafe, @last_key_len)
-          if LSM.compare_bytes(key, prev) <= 0
+          cmp = LSM.compare_bytes(key, prev)
+          if cmp < 0
             raise ArgumentError.new("SSTableWriter keys must be added in strictly ascending order")
+          elsif cmp == 0
+            if seq == 0_u64 || @last_seq == 0_u64 || seq >= @last_seq
+              raise ArgumentError.new("SSTableWriter keys must be added in strictly ascending order")
+            end
+            same_key = true
           end
+        end
+
+        # Flush completed block BEFORE starting a new user key so all MVCC versions
+        # of the same user key always reside within a single block!
+        if !same_key && @block_entry_count > 0 && @block_pos >= @block_size
+          flush_block
         end
 
         if key.size > @last_key_buf.size
@@ -140,6 +258,8 @@ module Querious
         end
         key.copy_to(@last_key_buf) unless key.empty?
         @last_key_len = key.size
+        @last_seq = seq
+        @max_seq = seq if seq > @max_seq
 
         if @block_first_key.nil?
           first_copy = Bytes.new(key.size)
@@ -149,7 +269,7 @@ module Querious
 
         flags = value.nil? ? SSTable::FLAG_TOMBSTONE : SSTable::FLAG_VALUE
         val_bytes = value || Bytes.empty
-        entry_len = SSTable::ENTRY_HEADER_SIZE + key.size + val_bytes.size
+        entry_len = SSTable::V2_ENTRY_HEADER_SIZE + key.size + val_bytes.size
         needed = @block_pos + entry_len
         if needed > @block_buf.size
           new_cap = @block_buf.size * 2
@@ -161,29 +281,37 @@ module Querious
 
         bptr = @block_buf.to_unsafe + @block_pos
         bptr[0] = flags
-        {% if flag?(:big_endian) %}
-          IO::ByteFormat::LittleEndian.encode(key.size.to_u32, @block_buf[@block_pos + 1, 4])
-          IO::ByteFormat::LittleEndian.encode(val_bytes.size.to_u32, @block_buf[@block_pos + 5, 4])
-        {% else %}
-          (bptr + 1).as(Pointer(UInt32)).value = key.size.to_u32
-          (bptr + 5).as(Pointer(UInt32)).value = val_bytes.size.to_u32
-        {% end %}
-        (bptr + SSTable::ENTRY_HEADER_SIZE).copy_from(key.to_unsafe, key.size) unless key.empty?
-        (bptr + SSTable::ENTRY_HEADER_SIZE + key.size).copy_from(val_bytes.to_unsafe, val_bytes.size) unless val_bytes.empty?
+        IO::ByteFormat::LittleEndian.encode(seq, Slice.new(bptr + 1, 8))
+        IO::ByteFormat::LittleEndian.encode(key.size.to_u32, Slice.new(bptr + 9, 4))
+        IO::ByteFormat::LittleEndian.encode(val_bytes.size.to_u32, Slice.new(bptr + 13, 4))
+        (bptr + SSTable::V2_ENTRY_HEADER_SIZE).copy_from(key.to_unsafe, key.size) unless key.empty?
+        (bptr + SSTable::V2_ENTRY_HEADER_SIZE + key.size).copy_from(val_bytes.to_unsafe, val_bytes.size) unless val_bytes.empty?
         @block_pos += entry_len
 
-        @bloom.add(key)
+        @bloom.add(key) unless same_key
         @block_entry_count += 1_u32
         @entry_count += 1_u64
-
-        if @block_pos >= @block_size
-          flush_block
-        end
       end
 
-      # Flushes remaining data, writes sparse index, Bloom filter, and footer,
-      # fsyncs if enabled, and atomically renames the file to `@path`.
-      # Returns total written file size in bytes.
+      # Records a half-open range tombstone `[start_key, end_key)` at `seq`.
+      def add_range_tombstone(start_key : Bytes, end_key : Bytes, seq : UInt64) : Nil
+        raise IO::Error.new("SSTableWriter already finished") if @finished
+        return if LSM.compare_bytes(start_key, end_key) >= 0
+        sk = Bytes.new(start_key.size)
+        start_key.copy_to(sk) unless start_key.empty?
+        ek = Bytes.new(end_key.size)
+        end_key.copy_to(ek) unless end_key.empty?
+        @range_tombstones << RangeTombstone.new(sk, ek, seq)
+        @max_seq = seq if seq > @max_seq
+      end
+
+      def add_range_tombstone(rt : RangeTombstone) : Nil
+        add_range_tombstone(rt.start_key, rt.end_key, rt.seq)
+      end
+
+      # Flushes remaining data, writes checksummed sparse index, Bloom filter,
+      # range tombstones, and footer, fsyncs file + parent dir if enabled, and
+      # atomically renames the file to `@path`. Returns total written file size.
       def finish : Int64
         raise IO::Error.new("SSTableWriter already finished") if @finished
         @finished = true
@@ -191,9 +319,9 @@ module Querious
         begin
           flush_block if @block_entry_count > 0
 
-          # Write sparse block index
+          # Write checksummed sparse block index
           index_offset = @bytes_written
-          index_io = IO::Memory.new(@index.size * 32 + 8)
+          index_io = IO::Memory.new(@index.size * 32 + 12)
           index_io.write_bytes(@index.size.to_u32, IO::ByteFormat::LittleEndian)
           @index.each do |entry|
             index_io.write_bytes(entry.first_key.size.to_u32, IO::ByteFormat::LittleEndian)
@@ -202,31 +330,65 @@ module Querious
             index_io.write_bytes(entry.block_size, IO::ByteFormat::LittleEndian)
             index_io.write_bytes(entry.entry_count, IO::ByteFormat::LittleEndian)
           end
+          index_payload = index_io.to_slice
+          index_crc = Digest::CRC32.checksum(index_payload)
+          index_io.write_bytes(index_crc, IO::ByteFormat::LittleEndian)
           index_bytes = index_io.to_slice
           @file.write(index_bytes)
           index_size = index_bytes.size.to_u32
           @bytes_written += index_size.to_u64
 
-          # Write Bloom filter
+          # Write checksummed Bloom filter
           bloom_offset = @bytes_written
-          bloom_bytes = @bloom.to_bytes
-          @file.write(bloom_bytes)
-          bloom_size = bloom_bytes.size.to_u32
+          bloom_payload = @bloom.to_bytes
+          bloom_crc = Digest::CRC32.checksum(bloom_payload)
+          @file.write(bloom_payload)
+          crc_buf = uninitialized UInt8[4]
+          IO::ByteFormat::LittleEndian.encode(bloom_crc, crc_buf.to_slice)
+          @file.write(crc_buf.to_slice)
+          bloom_size = (bloom_payload.size + 4).to_u32
           @bytes_written += bloom_size.to_u64
 
-          # Write checksummed 40-byte footer
-          footer = uninitialized UInt8[SSTable::FOOTER_SIZE]
+          # Write checksummed Range Tombstones block (if any)
+          range_del_offset = @bytes_written
+          range_del_size = 0_u32
+          unless @range_tombstones.empty?
+            rd_io = IO::Memory.new(@range_tombstones.size * 32 + 8)
+            rd_io.write_bytes(@range_tombstones.size.to_u32, IO::ByteFormat::LittleEndian)
+            @range_tombstones.each do |rt|
+              rd_io.write_bytes(rt.seq, IO::ByteFormat::LittleEndian)
+              rd_io.write_bytes(rt.start_key.size.to_u32, IO::ByteFormat::LittleEndian)
+              rd_io.write_bytes(rt.end_key.size.to_u32, IO::ByteFormat::LittleEndian)
+              rd_io.write(rt.start_key) unless rt.start_key.empty?
+              rd_io.write(rt.end_key) unless rt.end_key.empty?
+            end
+            rd_payload = rd_io.to_slice
+            rd_crc = Digest::CRC32.checksum(rd_payload)
+            rd_io.write_bytes(rd_crc, IO::ByteFormat::LittleEndian)
+            rd_bytes = rd_io.to_slice
+            @file.write(rd_bytes)
+            range_del_size = rd_bytes.size.to_u32
+            @bytes_written += range_del_size.to_u64
+          end
+
+          # Write checksummed 64-byte v2 footer
+          footer = uninitialized UInt8[SSTable::V2_FOOTER_SIZE]
           fslice = footer.to_slice
+          fslice.fill(0_u8)
           IO::ByteFormat::LittleEndian.encode(index_offset, fslice[0, 8])
           IO::ByteFormat::LittleEndian.encode(index_size, fslice[8, 4])
           IO::ByteFormat::LittleEndian.encode(bloom_offset, fslice[12, 8])
           IO::ByteFormat::LittleEndian.encode(bloom_size, fslice[20, 4])
-          IO::ByteFormat::LittleEndian.encode(@entry_count, fslice[24, 8])
-          crc = Digest::CRC32.checksum(fslice[0, 32])
-          IO::ByteFormat::LittleEndian.encode(crc, fslice[32, 4])
-          SSTable::MAGIC.copy_to(fslice + 36)
+          IO::ByteFormat::LittleEndian.encode(range_del_offset, fslice[24, 8])
+          IO::ByteFormat::LittleEndian.encode(range_del_size, fslice[32, 4])
+          IO::ByteFormat::LittleEndian.encode(@entry_count, fslice[36, 8])
+          IO::ByteFormat::LittleEndian.encode(@max_seq, fslice[44, 8])
+          IO::ByteFormat::LittleEndian.encode(0_u32, fslice[52, 4])
+          crc = Digest::CRC32.checksum(fslice[0, 56])
+          IO::ByteFormat::LittleEndian.encode(crc, fslice[56, 4])
+          SSTable::MAGIC.copy_to(fslice + 60)
           @file.write(fslice)
-          @bytes_written += SSTable::FOOTER_SIZE.to_u64
+          @bytes_written += SSTable::V2_FOOTER_SIZE.to_u64
 
           @file.flush
           @file.fsync if @fsync
@@ -234,6 +396,7 @@ module Querious
           @file.close
 
           File.rename(@tmp_path, @path)
+          LSM.fsync_dir(File.dirname(@path)) if @fsync
           total_size
         rescue ex
           cleanup_tmp
@@ -249,14 +412,39 @@ module Querious
 
       private def flush_block : Nil
         block_offset = @bytes_written
-        block_bytes = Slice.new(@block_buf.to_unsafe, @block_pos)
-        @file.write(block_bytes)
-        @bytes_written += @block_pos.to_u64
+        raw_bytes = Slice.new(@block_buf.to_unsafe, @block_pos)
+        uncompressed_size = @block_pos.to_u32
+
+        codec = Compression::None
+        payload = raw_bytes
+        if @compression.zstd? && raw_bytes.size > 0
+          compressed = SSTable.compress_zstd(raw_bytes, @zstd_level)
+          if compressed.size < raw_bytes.size
+            codec = Compression::Zstd
+            payload = compressed
+          end
+        end
+
+        hdr = uninitialized UInt8[SSTable::V2_BLOCK_HEADER_SIZE]
+        hslice = hdr.to_slice
+        hslice[0] = codec.value
+        IO::ByteFormat::LittleEndian.encode(uncompressed_size, hslice[1, 4])
+
+        crc = Digest::CRC32.initial
+        crc = Digest::CRC32.update(hslice[0, 5], crc)
+        crc = Digest::CRC32.update(payload, crc) unless payload.empty?
+        IO::ByteFormat::LittleEndian.encode(crc, hslice[5, 4])
+
+        @file.write(hslice)
+        @file.write(payload) unless payload.empty?
+
+        total_block_size = SSTable::V2_BLOCK_HEADER_SIZE + payload.size
+        @bytes_written += total_block_size.to_u64
 
         @index << SSTable::IndexEntry.new(
           first_key: @block_first_key.not_nil!,
           block_offset: block_offset,
-          block_size: @block_pos.to_u32,
+          block_size: total_block_size.to_u32,
           entry_count: @block_entry_count,
         )
 
@@ -273,36 +461,240 @@ module Querious
       end
     end
 
-    # Thread-safe immutable SSTable reader using mmap zero-copy block access,
-    # min/max key bounds pruning, Bloom filter rejection, and binary search
-    # over the in-memory sparse block index.
+    # Lazy, block-at-a-time streaming iterator over an `SSTableReader` supporting
+    # both forward (`seek_to_first`, `seek`, `next`) and reverse (`seek_to_last`,
+    # `prev`) traversal in O(block_size) RAM.
+    class SSTableIterator
+      @reader : SSTableReader
+      @block_idx : Int32 = -1
+      @block_bytes : Bytes = Bytes.empty
+      @entry_offsets = [] of Int32
+      @entry_idx : Int32 = -1
+      @cur_key : Bytes = Bytes.empty
+      @cur_val : Bytes? = nil
+      @cur_seq : UInt64 = 0_u64
+      @valid : Bool = false
+      @closed : Bool = false
+
+      def initialize(@reader : SSTableReader)
+        @reader.acquire_reader!
+      end
+
+      def finalize : Nil
+        close
+      end
+
+      def valid? : Bool
+        @valid && !@closed
+      end
+
+      def key : Bytes
+        raise IO::Error.new("SSTableIterator is not positioned at a valid entry") unless valid?
+        @cur_key
+      end
+
+      def value : Bytes?
+        raise IO::Error.new("SSTableIterator is not positioned at a valid entry") unless valid?
+        @cur_val
+      end
+
+      def seq : UInt64
+        raise IO::Error.new("SSTableIterator is not positioned at a valid entry") unless valid?
+        @cur_seq
+      end
+
+      def seek_to_first : Nil
+        ensure_open!
+        if @reader.block_count == 0
+          @valid = false
+          return
+        end
+        load_block(0)
+        if @entry_offsets.empty?
+          @valid = false
+        else
+          position_at(0)
+        end
+      end
+
+      def seek_to_last : Nil
+        ensure_open!
+        cnt = @reader.block_count
+        if cnt == 0
+          @valid = false
+          return
+        end
+        load_block(cnt - 1)
+        if @entry_offsets.empty?
+          @valid = false
+        else
+          position_at(@entry_offsets.size - 1)
+        end
+      end
+
+      # Positions at the first entry with `entry.key >= target`.
+      def seek(target : Bytes) : Nil
+        ensure_open!
+        cnt = @reader.block_count
+        if cnt == 0
+          @valid = false
+          return
+        end
+
+        bidx = @reader.find_block_for_key_internal(target)
+        bidx = 0 if bidx < 0
+
+        while bidx < cnt
+          load_block(bidx)
+          # Find first entry in block with key >= target
+          i = 0
+          n = @entry_offsets.size
+          while i < n
+            position_at(i)
+            return if LSM.compare_bytes(@cur_key, target) >= 0
+            i += 1
+          end
+          bidx += 1
+        end
+
+        @valid = false
+      end
+
+      # Positions at the last entry with `entry.key <= target`.
+      def seek_for_prev(target : Bytes) : Nil
+        ensure_open!
+        cnt = @reader.block_count
+        if cnt == 0
+          @valid = false
+          return
+        end
+
+        bidx = @reader.find_block_for_key_internal(target)
+        if bidx < 0
+          @valid = false
+          return
+        end
+
+        while bidx >= 0
+          load_block(bidx)
+          i = @entry_offsets.size - 1
+          while i >= 0
+            position_at(i)
+            return if LSM.compare_bytes(@cur_key, target) <= 0
+            i -= 1
+          end
+          bidx -= 1
+        end
+
+        @valid = false
+      end
+
+      def next : Nil
+        ensure_open!
+        return unless @valid
+        next_idx = @entry_idx + 1
+        if next_idx < @entry_offsets.size
+          position_at(next_idx)
+        elsif @block_idx + 1 < @reader.block_count
+          load_block(@block_idx + 1)
+          if @entry_offsets.empty?
+            @valid = false
+          else
+            position_at(0)
+          end
+        else
+          @valid = false
+        end
+      end
+
+      def prev : Nil
+        ensure_open!
+        return unless @valid
+        prev_idx = @entry_idx - 1
+        if prev_idx >= 0
+          position_at(prev_idx)
+        elsif @block_idx > 0
+          load_block(@block_idx - 1)
+          if @entry_offsets.empty?
+            @valid = false
+          else
+            position_at(@entry_offsets.size - 1)
+          end
+        else
+          @valid = false
+        end
+      end
+
+      def close : Nil
+        return if @closed
+        @closed = true
+        @valid = false
+        @block_bytes = Bytes.empty
+        @entry_offsets.clear
+        @reader.release_reader!
+      end
+
+      private def ensure_open! : Nil
+        raise IO::Error.new("SSTableIterator is closed") if @closed
+      end
+
+      private def load_block(bidx : Int32) : Nil
+        return if @block_idx == bidx && !@entry_offsets.empty?
+        @block_idx = bidx
+        @block_bytes = @reader.read_verified_block_by_index(bidx)
+        @entry_offsets.clear
+        @reader.parse_block_offsets(@block_bytes, @reader.index_entry(bidx).entry_count, @entry_offsets)
+      end
+
+      private def position_at(idx : Int32) : Nil
+        @entry_idx = idx
+        off = @entry_offsets[idx]
+        @cur_key, @cur_val, @cur_seq = @reader.decode_entry_at(@block_bytes, off)
+        @valid = true
+      end
+    end
+
+    # Thread-safe immutable SSTable reader using 64-bit-safe mmap / pread access,
+    # per-block IEEE CRC32 verification, optional Zstd decompression, shared
+    # `BlockCache`, reference-counted safe `munmap`, min/max key bounds pruning,
+    # Bloom filter rejection, and backward-compatible v1 + v2 format support.
     class SSTableReader
       getter path : String
       getter entry_count : UInt64
       getter file_size : Int64
+      getter format_version : UInt32
+      getter max_seq : UInt64
       getter bloom_filter : BloomFilter
-      getter? closed : Bool = false
+      getter range_tombstones : Array(RangeTombstone)
+      getter first_key : Bytes
+      getter last_key : Bytes
+      getter cache_id : UInt64
 
       @file : File
       @index : Array(SSTable::IndexEntry)
-      @first_key : Bytes = Bytes.empty
-      @last_key : Bytes = Bytes.empty
+      @block_cache : BlockCache?
       @mmap_ptr : Pointer(UInt8) = Pointer(UInt8).null
       @mmap_size : LibC::SizeT = 0_u64
-      @mutex = Mutex.new
+      @io_mutex = Mutex.new
+      @state_mutex = Mutex.new
+      @active_readers : Int32 = 0
+      @close_requested : Bool = false
+      @resources_freed : Bool = false
+      @unlink_on_free : Bool = false
 
-      def self.open(path : String) : SSTableReader
-        new(path)
+      def self.open(path : String, block_cache : BlockCache? = nil) : SSTableReader
+        new(path, block_cache: block_cache)
       end
 
-      def initialize(@path : String)
+      def initialize(@path : String, @block_cache : BlockCache? = nil)
+        @cache_id = SSTable.allocate_cache_id
         file = File.open(@path, "rb")
         mmap_ptr = Pointer(UInt8).null
         mmap_size = 0_u64
 
-        file_size, entry_count, index, bloom_filter, first_key, last_key = begin
+        parsed = begin
           fsize = file.size.to_i64
-          min_size = (SSTable::HEADER_SIZE + SSTable::FOOTER_SIZE).to_i64
+          min_size = (SSTable::HEADER_SIZE + SSTable::V1_FOOTER_SIZE).to_i64
           if fsize < min_size
             raise IO::Error.new("Corrupted SSTable #{@path}: file too small (#{fsize} bytes)")
           end
@@ -322,98 +714,19 @@ module Querious
             end
           {% end %}
 
-          if !mmap_ptr.null?
-            raw = Slice.new(mmap_ptr, fsize.to_i32)
+          header = read_raw_slice(file, mmap_ptr, fsize, 0_i64, SSTable::HEADER_SIZE)
+          unless header[0, 4] == SSTable::MAGIC
+            raise IO::Error.new("Invalid SSTable magic in header of #{@path}")
+          end
+          version = IO::ByteFormat::LittleEndian.decode(UInt32, header[4, 4])
 
-            unless raw[0, 4] == SSTable::MAGIC
-              raise IO::Error.new("Invalid SSTable magic in header of #{@path}")
-            end
-            version = IO::ByteFormat::LittleEndian.decode(UInt32, raw[4, 4])
-            unless version == SSTable::FORMAT_VERSION
-              raise IO::Error.new("Unsupported SSTable version #{version} in #{@path}")
-            end
-
-            footer = raw[fsize - SSTable::FOOTER_SIZE, SSTable::FOOTER_SIZE]
-            unless footer[36, 4] == SSTable::MAGIC
-              raise IO::Error.new("Invalid SSTable magic in footer of #{@path}")
-            end
-            stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, footer[32, 4])
-            computed_crc = Digest::CRC32.checksum(footer[0, 32])
-            unless stored_crc == computed_crc
-              raise IO::Error.new("Corrupted SSTable footer CRC32 in #{@path}")
-            end
-
-            index_offset = IO::ByteFormat::LittleEndian.decode(UInt64, footer[0, 8])
-            index_size = IO::ByteFormat::LittleEndian.decode(UInt32, footer[8, 4])
-            bloom_offset = IO::ByteFormat::LittleEndian.decode(UInt64, footer[12, 8])
-            bloom_size = IO::ByteFormat::LittleEndian.decode(UInt32, footer[20, 4])
-            entries = IO::ByteFormat::LittleEndian.decode(UInt64, footer[24, 8])
-
-            decoded_index = decode_index(raw[index_offset.to_i64, index_size.to_i32])
-            decoded_bloom = BloomFilter.from_bytes(raw[bloom_offset.to_i64, bloom_size.to_i32])
-
-            fk = decoded_index.empty? ? Bytes.empty : decoded_index[0].first_key
-            lk = if decoded_index.empty?
-                   Bytes.empty
-                 else
-                   last_meta = decoded_index.last
-                   extract_last_key(mmap_ptr + last_meta.block_offset, last_meta.entry_count)
-                 end
-
-            {fsize, entries, decoded_index, decoded_bloom, fk, lk}
+          case version
+          when SSTable::FORMAT_VERSION_V1
+            parse_v1_metadata(file, mmap_ptr, fsize)
+          when SSTable::FORMAT_VERSION_V2
+            parse_v2_metadata(file, mmap_ptr, fsize)
           else
-            # Fallback for non-unix or failed mmap
-            header = Bytes.new(SSTable::HEADER_SIZE)
-            file.read_fully(header)
-            unless header[0, 4] == SSTable::MAGIC
-              raise IO::Error.new("Invalid SSTable magic in header of #{@path}")
-            end
-            version = IO::ByteFormat::LittleEndian.decode(UInt32, header[4, 4])
-            unless version == SSTable::FORMAT_VERSION
-              raise IO::Error.new("Unsupported SSTable version #{version} in #{@path}")
-            end
-
-            file.seek(fsize - SSTable::FOOTER_SIZE, IO::Seek::Set)
-            footer = Bytes.new(SSTable::FOOTER_SIZE)
-            file.read_fully(footer)
-            unless footer[36, 4] == SSTable::MAGIC
-              raise IO::Error.new("Invalid SSTable magic in footer of #{@path}")
-            end
-
-            stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, footer[32, 4])
-            computed_crc = Digest::CRC32.checksum(footer[0, 32])
-            unless stored_crc == computed_crc
-              raise IO::Error.new("Corrupted SSTable footer CRC32 in #{@path}")
-            end
-
-            index_offset = IO::ByteFormat::LittleEndian.decode(UInt64, footer[0, 8])
-            index_size = IO::ByteFormat::LittleEndian.decode(UInt32, footer[8, 4])
-            bloom_offset = IO::ByteFormat::LittleEndian.decode(UInt64, footer[12, 8])
-            bloom_size = IO::ByteFormat::LittleEndian.decode(UInt32, footer[20, 4])
-            entries = IO::ByteFormat::LittleEndian.decode(UInt64, footer[24, 8])
-
-            file.seek(index_offset.to_i64, IO::Seek::Set)
-            index_bytes = Bytes.new(index_size.to_i32)
-            file.read_fully(index_bytes)
-            decoded_index = decode_index(index_bytes)
-
-            file.seek(bloom_offset.to_i64, IO::Seek::Set)
-            bloom_bytes = Bytes.new(bloom_size.to_i32)
-            file.read_fully(bloom_bytes)
-            decoded_bloom = BloomFilter.from_bytes(bloom_bytes)
-
-            fk = decoded_index.empty? ? Bytes.empty : decoded_index[0].first_key
-            lk = if decoded_index.empty?
-                   Bytes.empty
-                 else
-                   last_meta = decoded_index.last
-                   file.seek(last_meta.block_offset.to_i64, IO::Seek::Set)
-                   last_block = Bytes.new(last_meta.block_size.to_i32)
-                   file.read_fully(last_block)
-                   extract_last_key(last_block.to_unsafe, last_meta.entry_count)
-                 end
-
-            {fsize, entries, decoded_index, decoded_bloom, fk, lk}
+            raise IO::Error.new("Unsupported SSTable version #{version} in #{@path}")
           end
         rescue ex
           {% if flag?(:unix) %}
@@ -428,20 +741,35 @@ module Querious
         @file = file
         @mmap_ptr = mmap_ptr
         @mmap_size = mmap_size
-        @file_size = file_size
-        @entry_count = entry_count
-        @index = index
-        @bloom_filter = bloom_filter
-        @first_key = first_key
-        @last_key = last_key
+        @file_size = parsed[0]
+        @format_version = parsed[1]
+        @entry_count = parsed[2]
+        @max_seq = parsed[3]
+        @index = parsed[4]
+        @bloom_filter = parsed[5]
+        @range_tombstones = parsed[6]
+        @first_key = parsed[7]
+        @last_key = parsed[8]
       end
 
       def finalize : Nil
-        unmap!
+        unless @resources_freed
+          @resources_freed = true
+          unmap_internal!
+          @file.close rescue nil
+        end
+      end
+
+      def closed? : Bool
+        @state_mutex.synchronize { @close_requested }
       end
 
       def block_count : Int32
         @index.size
+      end
+
+      def has_range_tombstones? : Bool
+        !@range_tombstones.empty?
       end
 
       # Returns `true` if `key` falls within `[first_key, last_key]` of this SSTable.
@@ -451,42 +779,60 @@ module Querious
         LSM.compare_bytes(key, @first_key) >= 0 && LSM.compare_bytes(key, @last_key) <= 0
       end
 
-      # Point lookup returning `{found, value_or_nil_tombstone}`:
+      # Returns `true` if `key` is covered by any range tombstone in this SSTable
+      # visible at `read_seq` (with `tombstone.seq >= entry_seq`), returning the
+      # highest covering tombstone seq or `0_u64`.
+      def covering_range_tombstone_seq(key : Bytes, read_seq : UInt64 = UInt64::MAX) : UInt64
+        max_rt = 0_u64
+        @range_tombstones.each do |rt|
+          next if rt.seq > read_seq
+          if LSM.compare_bytes(key, rt.start_key) >= 0 && LSM.compare_bytes(key, rt.end_key) < 0
+            max_rt = rt.seq if rt.seq > max_rt
+          end
+        end
+        max_rt
+      end
+
+      # Point lookup returning `{found, value_or_nil_tombstone}` at latest seq:
       # - `{false, nil}`: key is not in this SSTable
       # - `{true, Bytes}`: key found with live value
       # - `{true, nil}`: key found as a tombstone (deleted)
       def get(key : Bytes) : {Bool, Bytes?}
-        raise IO::Error.new("SSTableReader is closed") if @closed
-        return {false, nil} if @index.empty?
-        return {false, nil} if LSM.compare_bytes(key, @first_key) < 0 || LSM.compare_bytes(key, @last_key) > 0
-        return {false, nil} unless @bloom_filter.might_contain?(key)
-
-        lookup_in_blocks(key)
+        found, val, _seq = get_at(key, UInt64::MAX)
+        {found, val}
       end
 
-      # Point lookup reusing precomputed Bloom filter hashes `(h1, h2)` after
-      # O(1) min/max key bounds pruning.
-      protected def get_with_hashes(key : Bytes, h1 : UInt64, h2 : UInt64) : {Bool, Bytes?}
-        raise IO::Error.new("SSTableReader is closed") if @closed
-        return {false, nil} if @index.empty?
-        return {false, nil} if LSM.compare_bytes(key, @first_key) < 0 || LSM.compare_bytes(key, @last_key) > 0
-        return {false, nil} unless @bloom_filter.might_contain_hashes?(h1, h2)
+      # MVCC point lookup returning `{found, value_or_nil_tombstone, entry_seq}`
+      # for the newest version of `key` with `entry_seq <= read_seq`.
+      def get_at(key : Bytes, read_seq : UInt64 = UInt64::MAX) : {Bool, Bytes?, UInt64}
+        with_reader_pin do
+          return {false, nil, 0_u64} if @index.empty?
+          return {false, nil, 0_u64} if LSM.compare_bytes(key, @first_key) < 0 || LSM.compare_bytes(key, @last_key) > 0
+          return {false, nil, 0_u64} unless @bloom_filter.might_contain?(key)
 
-        lookup_in_blocks(key)
-      end
-
-      @[AlwaysInline]
-      private def lookup_in_blocks(key : Bytes) : {Bool, Bytes?}
-        block_idx = find_block_for_key(key)
-        return {false, nil} if block_idx < 0
-
-        meta = @index.to_unsafe[block_idx]
-        if !@mmap_ptr.null?
-          scan_block_ptr(@mmap_ptr + meta.block_offset, meta.entry_count, key)
-        else
-          block = read_block_fallback(meta)
-          scan_block_ptr(block.to_unsafe, meta.entry_count, key)
+          lookup_in_blocks(key, read_seq)
         end
+      end
+
+      # Point lookup reusing precomputed Bloom filter hashes `(h1, h2)`.
+      protected def get_with_hashes(key : Bytes, h1 : UInt64, h2 : UInt64) : {Bool, Bytes?}
+        found, val, _seq = get_at_with_hashes(key, h1, h2, UInt64::MAX)
+        {found, val}
+      end
+
+      protected def get_at_with_hashes(key : Bytes, h1 : UInt64, h2 : UInt64, read_seq : UInt64 = UInt64::MAX) : {Bool, Bytes?, UInt64}
+        with_reader_pin do
+          return {false, nil, 0_u64} if @index.empty?
+          return {false, nil, 0_u64} if LSM.compare_bytes(key, @first_key) < 0 || LSM.compare_bytes(key, @last_key) > 0
+          return {false, nil, 0_u64} unless @bloom_filter.might_contain_hashes?(h1, h2)
+
+          lookup_in_blocks(key, read_seq)
+        end
+      end
+
+      # Creates a lazy block-at-a-time streaming iterator over this SSTable.
+      def iterator : SSTableIterator
+        SSTableIterator.new(self)
       end
 
       # Iterates entries in `[start_key, end_key)` (or inclusive if `end_inclusive`
@@ -497,93 +843,72 @@ module Querious
         end_inclusive : Bool = false,
         & : Bytes, Bytes? ->
       ) : Nil
-        each_entry_view(start_key, end_key, end_inclusive) do |k, v|
+        each_entry_with_seq(start_key, end_key, end_inclusive) do |k, v, _seq|
           yield copy_slice(k), (v ? copy_slice(v) : nil)
         end
       end
 
-      # Zero-copy range iterator yielding `Bytes` slices directly backed by the
-      # mapped SSTable (or temporary block buffer). Callers must not retain the
-      # yielded slices past `close` without copying.
-      protected def each_entry_view(
+      protected def each_entry_with_seq(
         start_key : Bytes? = nil,
         end_key : Bytes? = nil,
         end_inclusive : Bool = false,
-        & : Bytes, Bytes? ->
+        & : Bytes, Bytes?, UInt64 ->
       ) : Nil
-        raise IO::Error.new("SSTableReader is closed") if @closed
-        return if @index.empty?
+        with_reader_pin do
+          return if @index.empty?
 
-        if sk = start_key
-          return if LSM.compare_bytes(sk, @last_key) > 0
-        end
-        if ek = end_key
-          cmp = LSM.compare_bytes(@first_key, ek)
-          return if end_inclusive ? cmp > 0 : cmp >= 0
-        end
-
-        block_idx = if sk = start_key
-                      idx = find_block_for_key(sk)
-                      idx < 0 ? 0 : idx
-                    else
-                      0
-                    end
-
-        idx_ptr = @index.to_unsafe
-        idx_size = @index.size
-        mmap_ptr = @mmap_ptr
-        use_mmap = !mmap_ptr.null?
-
-        while block_idx < idx_size
-          meta = idx_ptr[block_idx]
+          if sk = start_key
+            return if LSM.compare_bytes(sk, @last_key) > 0
+          end
           if ek = end_key
-            cmp = LSM.compare_bytes(meta.first_key, ek)
-            break if end_inclusive ? cmp > 0 : cmp >= 0
+            cmp = LSM.compare_bytes(@first_key, ek)
+            return if end_inclusive ? cmp > 0 : cmp >= 0
           end
 
-          bptr = use_mmap ? (mmap_ptr + meta.block_offset) : read_block_fallback(meta).to_unsafe
-          offset = 0
-          done = false
-          count = meta.entry_count
-          i = 0_u32
+          block_idx = if sk = start_key
+                        idx = find_block_for_key(sk)
+                        idx < 0 ? 0 : idx
+                      else
+                        0
+                      end
 
-          while i < count
-            flags = bptr[offset]
-            key_len = decode_u32_le(bptr + offset + 1).to_i32
-            val_len = decode_u32_le(bptr + offset + 5).to_i32
-            offset += SSTable::ENTRY_HEADER_SIZE
-
-            entry_key = Slice.new(bptr + offset, key_len)
-            offset += key_len
-
-            entry_val : Bytes? = if flags == SSTable::FLAG_TOMBSTONE
-              offset += val_len
-              nil
-            else
-              v = Slice.new(bptr + offset, val_len)
-              offset += val_len
-              v
-            end
-
-            i += 1_u32
-
-            if sk = start_key
-              next if LSM.compare_bytes(entry_key, sk) < 0
-            end
-
+          idx_size = @index.size
+          while block_idx < idx_size
+            meta = @index[block_idx]
             if ek = end_key
-              cmp = LSM.compare_bytes(entry_key, ek)
-              if end_inclusive ? cmp > 0 : cmp >= 0
-                done = true
-                break
-              end
+              cmp = LSM.compare_bytes(meta.first_key, ek)
+              break if end_inclusive ? cmp > 0 : cmp >= 0
             end
 
-            yield entry_key, entry_val
-          end
+            block_bytes = read_verified_block_unlocked(meta)
+            offset = 0
+            done = false
+            count = meta.entry_count
+            i = 0_u32
 
-          break if done
-          block_idx += 1
+            while i < count
+              entry_key, entry_val, entry_seq, next_off = decode_entry_and_advance(block_bytes, offset)
+              offset = next_off
+              i += 1_u32
+
+              if sk = start_key
+                next if LSM.compare_bytes(entry_key, sk) < 0
+              end
+
+              if ek = end_key
+                cmp = LSM.compare_bytes(entry_key, ek)
+                if end_inclusive ? cmp > 0 : cmp >= 0
+                  done = true
+                  break
+                end
+              end
+
+              yield entry_key, entry_val, entry_seq
+            end
+
+            break if done
+            block_idx += 1
+          end
         end
       end
 
@@ -602,29 +927,103 @@ module Querious
         result
       end
 
-      # Zero-copy range scan used internally by `LSM::Engine` before final merge copy.
-      protected def scan_views(
-        start_key : Bytes? = nil,
-        end_key : Bytes? = nil,
-        end_inclusive : Bool = false,
-      ) : Array({Bytes, Bytes?})
-        result = [] of {Bytes, Bytes?}
-        each_entry_view(start_key, end_key, end_inclusive) do |k, v|
-          result << {k, v}
+      # Marks the SSTable for closure; immediately unmaps and closes if no active
+      # readers/iterators hold a pin, or defers unmap+close (and optional unlink)
+      # until the last pinned reader releases!
+      def close(unlink_when_unused : Bool = false) : Nil
+        should_free = false
+        @state_mutex.synchronize do
+          @unlink_on_free = true if unlink_when_unused
+          @close_requested = true
+          if @active_readers == 0 && !@resources_freed
+            @resources_freed = true
+            should_free = true
+          end
         end
-        result
+        free_resources! if should_free
       end
 
-      def close : Nil
-        @mutex.synchronize do
-          return if @closed
-          @closed = true
-          unmap!
-          @file.close
+      protected def acquire_reader! : Nil
+        @state_mutex.synchronize do
+          raise IO::Error.new("SSTableReader is closed") if @close_requested || @resources_freed
+          @active_readers += 1
         end
       end
 
-      private def unmap! : Nil
+      protected def release_reader! : Nil
+        should_free = false
+        @state_mutex.synchronize do
+          @active_readers -= 1 if @active_readers > 0
+          if @close_requested && @active_readers == 0 && !@resources_freed
+            @resources_freed = true
+            should_free = true
+          end
+        end
+        free_resources! if should_free
+      end
+
+      protected def index_entry(idx : Int32) : SSTable::IndexEntry
+        @index[idx]
+      end
+
+      protected def find_block_for_key_internal(key : Bytes) : Int32
+        find_block_for_key(key)
+      end
+
+      protected def read_verified_block_by_index(idx : Int32) : Bytes
+        read_verified_block_unlocked(@index[idx])
+      end
+
+      protected def parse_block_offsets(block_bytes : Bytes, count : UInt32, out_offsets : Array(Int32)) : Nil
+        offset = 0
+        len = block_bytes.size
+        hdr_size = @format_version == SSTable::FORMAT_VERSION_V1 ? SSTable::V1_ENTRY_HEADER_SIZE : SSTable::V2_ENTRY_HEADER_SIZE
+        i = 0_u32
+        while i < count
+          if offset + hdr_size > len
+            raise IO::Error.new("Corrupted SSTable #{@path}: truncated entry header at offset #{offset}")
+          end
+          out_offsets << offset
+          if @format_version == SSTable::FORMAT_VERSION_V1
+            klen = decode_u32_le(block_bytes.to_unsafe + offset + 1).to_i64
+            vlen = decode_u32_le(block_bytes.to_unsafe + offset + 5).to_i64
+          else
+            klen = decode_u32_le(block_bytes.to_unsafe + offset + 9).to_i64
+            vlen = decode_u32_le(block_bytes.to_unsafe + offset + 13).to_i64
+          end
+          next_off = offset.to_i64 + hdr_size.to_i64 + klen + vlen
+          if next_off > len.to_i64
+            raise IO::Error.new("Corrupted SSTable #{@path}: entry extends past block boundary")
+          end
+          offset = next_off.to_i32
+          i += 1_u32
+        end
+      end
+
+      protected def decode_entry_at(block_bytes : Bytes, offset : Int32) : {Bytes, Bytes?, UInt64}
+        k, v, seq, _ = decode_entry_and_advance(block_bytes, offset)
+        {k, v, seq}
+      end
+
+      private def with_reader_pin(&)
+        acquire_reader!
+        begin
+          yield
+        ensure
+          release_reader!
+        end
+      end
+
+      private def free_resources! : Nil
+        @block_cache.try(&.invalidate_table(@cache_id))
+        unmap_internal!
+        @file.close rescue nil
+        if @unlink_on_free
+          File.delete?(@path)
+        end
+      end
+
+      private def unmap_internal! : Nil
         {% if flag?(:unix) %}
           unless @mmap_ptr.null?
             LibC.munmap(@mmap_ptr.as(Pointer(Void)), @mmap_size)
@@ -634,10 +1033,198 @@ module Querious
         {% end %}
       end
 
-      # Binary search returning the largest block index with `first_key <= key`,
-      # or `-1` if `key < @index[0].first_key`.
+      private def lookup_in_blocks(key : Bytes, read_seq : UInt64) : {Bool, Bytes?, UInt64}
+        block_idx = find_block_for_key(key)
+        return {false, nil, 0_u64} if block_idx < 0
+
+        meta = @index[block_idx]
+        block_bytes = read_verified_block_unlocked(meta)
+        scan_block_bytes(block_bytes, meta.entry_count, key, read_seq)
+      end
+
+      private def read_verified_block_unlocked(meta : SSTable::IndexEntry) : Bytes
+        if cache = @block_cache
+          if cached = cache.get(@cache_id, meta.block_offset)
+            return cached
+          end
+        end
+
+        raw = read_file_region(meta.block_offset.to_i64, meta.block_size.to_i32)
+
+        uncompressed = if @format_version == SSTable::FORMAT_VERSION_V1
+                         # Copy out of mmap so block cache owns stable bytes
+                         copy_slice(raw)
+                       else
+                         decode_v2_block(raw)
+                       end
+
+        if cache = @block_cache
+          cache.put(@cache_id, meta.block_offset, uncompressed)
+        end
+        uncompressed
+      end
+
+      private def decode_v2_block(raw : Bytes) : Bytes
+        if raw.size < SSTable::V2_BLOCK_HEADER_SIZE
+          raise IO::Error.new("Corrupted SSTable #{@path}: truncated v2 block header (#{raw.size} bytes)")
+        end
+        codec_byte = raw[0]
+        codec = Compression.from_value?(codec_byte) || raise IO::Error.new("Unknown SSTable block compression codec #{codec_byte} in #{@path}")
+        uncompressed_size = IO::ByteFormat::LittleEndian.decode(UInt32, raw[1, 4]).to_i32
+        stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, raw[5, 4])
+        payload = raw[SSTable::V2_BLOCK_HEADER_SIZE, raw.size - SSTable::V2_BLOCK_HEADER_SIZE]
+
+        crc = Digest::CRC32.initial
+        crc = Digest::CRC32.update(raw[0, 5], crc)
+        crc = Digest::CRC32.update(payload, crc) unless payload.empty?
+        unless crc == stored_crc
+          raise IO::Error.new("Corrupted SSTable data block CRC32 in #{@path}")
+        end
+
+        case codec
+        when .none?
+          unless payload.size == uncompressed_size
+            raise IO::Error.new("Corrupted SSTable uncompressed block size in #{@path}: expected #{uncompressed_size}, got #{payload.size}")
+          end
+          copy_slice(payload)
+        when .zstd?
+          SSTable.decompress_zstd(payload, uncompressed_size)
+        else
+          raise IO::Error.new("Unsupported SSTable block compression codec #{codec} in #{@path}")
+        end
+      end
+
+      # 64-bit safe region read (supports >2 GiB files without Int32 truncation!).
+      private def read_file_region(offset : Int64, length : Int32) : Bytes
+        if offset < 0_i64 || length < 0 || offset > @file_size || length.to_i64 > @file_size - offset
+          raise IO::Error.new("SSTable #{@path} out-of-bounds read: offset=#{offset}, len=#{length}, file_size=#{@file_size}")
+        end
+        return Bytes.empty if length == 0
+
+        if !@mmap_ptr.null?
+          Slice.new(@mmap_ptr + offset, length)
+        else
+          buf = Bytes.new(length)
+          @io_mutex.synchronize do
+            @file.seek(offset, IO::Seek::Set)
+            @file.read_fully(buf)
+          end
+          buf
+        end
+      end
+
+      private def read_raw_slice(file : File, mmap_ptr : Pointer(UInt8), fsize : Int64, offset : Int64, length : Int32) : Bytes
+        if offset < 0_i64 || length < 0 || offset > fsize || length.to_i64 > fsize - offset
+          raise IO::Error.new("SSTable #{@path} out-of-bounds metadata read: offset=#{offset}, len=#{length}, file_size=#{fsize}")
+        end
+        return Bytes.empty if length == 0
+        if !mmap_ptr.null?
+          Slice.new(mmap_ptr + offset, length)
+        else
+          buf = Bytes.new(length)
+          file.seek(offset, IO::Seek::Set)
+          file.read_fully(buf)
+          buf
+        end
+      end
+
+      private def parse_v1_metadata(file : File, mmap_ptr : Pointer(UInt8), fsize : Int64)
+        footer = read_raw_slice(file, mmap_ptr, fsize, fsize - SSTable::V1_FOOTER_SIZE, SSTable::V1_FOOTER_SIZE)
+        unless footer[36, 4] == SSTable::MAGIC
+          raise IO::Error.new("Invalid SSTable magic in v1 footer of #{@path}")
+        end
+        stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, footer[32, 4])
+        computed_crc = Digest::CRC32.checksum(footer[0, 32])
+        unless stored_crc == computed_crc
+          raise IO::Error.new("Corrupted SSTable footer CRC32 in #{@path}")
+        end
+
+        index_offset = IO::ByteFormat::LittleEndian.decode(UInt64, footer[0, 8]).to_i64
+        index_size = IO::ByteFormat::LittleEndian.decode(UInt32, footer[8, 4]).to_i32
+        bloom_offset = IO::ByteFormat::LittleEndian.decode(UInt64, footer[12, 8]).to_i64
+        bloom_size = IO::ByteFormat::LittleEndian.decode(UInt32, footer[20, 4]).to_i32
+        entries = IO::ByteFormat::LittleEndian.decode(UInt64, footer[24, 8])
+
+        index_bytes = read_raw_slice(file, mmap_ptr, fsize, index_offset, index_size)
+        decoded_index = decode_index(index_bytes, fsize, verify_crc: false)
+
+        bloom_bytes = read_raw_slice(file, mmap_ptr, fsize, bloom_offset, bloom_size)
+        decoded_bloom = BloomFilter.from_bytes(bloom_bytes)
+
+        fk = decoded_index.empty? ? Bytes.empty : decoded_index[0].first_key
+        lk = if decoded_index.empty?
+               Bytes.empty
+             else
+               last_meta = decoded_index.last
+               last_block = read_raw_slice(file, mmap_ptr, fsize, last_meta.block_offset.to_i64, last_meta.block_size.to_i32)
+               extract_last_key_v1(last_block, last_meta.entry_count)
+             end
+
+        {fsize, SSTable::FORMAT_VERSION_V1, entries, 0_u64, decoded_index, decoded_bloom, [] of RangeTombstone, fk, lk}
+      end
+
+      private def parse_v2_metadata(file : File, mmap_ptr : Pointer(UInt8), fsize : Int64)
+        min_v2 = (SSTable::HEADER_SIZE + SSTable::V2_FOOTER_SIZE).to_i64
+        if fsize < min_v2
+          raise IO::Error.new("Corrupted SSTable v2 #{@path}: file too small (#{fsize} bytes)")
+        end
+
+        footer = read_raw_slice(file, mmap_ptr, fsize, fsize - SSTable::V2_FOOTER_SIZE, SSTable::V2_FOOTER_SIZE)
+        unless footer[60, 4] == SSTable::MAGIC
+          raise IO::Error.new("Invalid SSTable magic in v2 footer of #{@path}")
+        end
+        stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, footer[56, 4])
+        computed_crc = Digest::CRC32.checksum(footer[0, 56])
+        unless stored_crc == computed_crc
+          raise IO::Error.new("Corrupted SSTable footer CRC32 in #{@path}")
+        end
+
+        index_offset = IO::ByteFormat::LittleEndian.decode(UInt64, footer[0, 8]).to_i64
+        index_size = IO::ByteFormat::LittleEndian.decode(UInt32, footer[8, 4]).to_i32
+        bloom_offset = IO::ByteFormat::LittleEndian.decode(UInt64, footer[12, 8]).to_i64
+        bloom_size = IO::ByteFormat::LittleEndian.decode(UInt32, footer[20, 4]).to_i32
+        range_del_offset = IO::ByteFormat::LittleEndian.decode(UInt64, footer[24, 8]).to_i64
+        range_del_size = IO::ByteFormat::LittleEndian.decode(UInt32, footer[32, 4]).to_i32
+        entries = IO::ByteFormat::LittleEndian.decode(UInt64, footer[36, 8])
+        max_seq = IO::ByteFormat::LittleEndian.decode(UInt64, footer[44, 8])
+
+        index_bytes = read_raw_slice(file, mmap_ptr, fsize, index_offset, index_size)
+        decoded_index = decode_index(index_bytes, fsize, verify_crc: true)
+
+        bloom_raw = read_raw_slice(file, mmap_ptr, fsize, bloom_offset, bloom_size)
+        if bloom_raw.size < 4
+          raise IO::Error.new("Corrupted SSTable Bloom filter block in #{@path}")
+        end
+        bloom_payload = bloom_raw[0, bloom_raw.size - 4]
+        stored_bcrc = IO::ByteFormat::LittleEndian.decode(UInt32, bloom_raw[bloom_raw.size - 4, 4])
+        unless Digest::CRC32.checksum(bloom_payload) == stored_bcrc
+          raise IO::Error.new("Corrupted SSTable Bloom filter CRC32 in #{@path}")
+        end
+        decoded_bloom = BloomFilter.from_bytes(bloom_payload)
+
+        decoded_rts = if range_del_size > 0
+                        rd_raw = read_raw_slice(file, mmap_ptr, fsize, range_del_offset, range_del_size)
+                        decode_range_tombstones(rd_raw)
+                      else
+                        [] of RangeTombstone
+                      end
+
+        fk = decoded_index.empty? ? Bytes.empty : decoded_index[0].first_key
+        lk = if decoded_index.empty?
+               Bytes.empty
+             else
+               last_meta = decoded_index.last
+               raw_block = read_raw_slice(file, mmap_ptr, fsize, last_meta.block_offset.to_i64, last_meta.block_size.to_i32)
+               uncompressed = decode_v2_block(raw_block)
+               extract_last_key_v2(uncompressed, last_meta.entry_count)
+             end
+
+        {fsize, SSTable::FORMAT_VERSION_V2, entries, max_seq, decoded_index, decoded_bloom, decoded_rts, fk, lk}
+      end
+
       @[AlwaysInline]
       private def find_block_for_key(key : Bytes) : Int32
+        return -1 if @index.empty?
         idx_ptr = @index.to_unsafe
         return -1 if LSM.compare_bytes(key, idx_ptr[0].first_key) < 0
 
@@ -657,64 +1244,104 @@ module Querious
         ans
       end
 
-      private def read_block_fallback(meta : SSTable::IndexEntry) : Bytes
-        buf = Bytes.new(meta.block_size.to_i32)
-        @mutex.synchronize do
-          raise IO::Error.new("SSTableReader is closed") if @closed
-          @file.seek(meta.block_offset.to_i64, IO::Seek::Set)
-          @file.read_fully(buf)
-        end
-        buf
-      end
-
-      @[AlwaysInline]
-      private def scan_block_ptr(bptr : Pointer(UInt8), count : UInt32, key : Bytes) : {Bool, Bytes?}
-        kptr = key.to_unsafe
-        klen = key.size
+      private def scan_block_bytes(block_bytes : Bytes, count : UInt32, key : Bytes, read_seq : UInt64) : {Bool, Bytes?, UInt64}
         offset = 0
         i = 0_u32
         while i < count
+          ek, ev, eseq, next_off = decode_entry_and_advance(block_bytes, offset)
+          offset = next_off
+          i += 1_u32
+
+          cmp = LSM.compare_bytes(ek, key)
+          if cmp == 0
+            next if eseq > read_seq
+            return {true, (ev ? copy_slice(ev) : nil), eseq}
+          elsif cmp > 0
+            return {false, nil, 0_u64}
+          end
+        end
+        {false, nil, 0_u64}
+      end
+
+      @[AlwaysInline]
+      private def decode_entry_and_advance(block_bytes : Bytes, offset : Int32) : {Bytes, Bytes?, UInt64, Int32}
+        bptr = block_bytes.to_unsafe
+        len = block_bytes.size
+
+        if @format_version == SSTable::FORMAT_VERSION_V1
+          if offset + SSTable::V1_ENTRY_HEADER_SIZE > len
+            raise IO::Error.new("Corrupted SSTable v1 block in #{@path}: truncated header")
+          end
           flags = bptr[offset]
           key_len = decode_u32_le(bptr + offset + 1).to_i32
           val_len = decode_u32_le(bptr + offset + 5).to_i32
-          offset += SSTable::ENTRY_HEADER_SIZE
-
-          ekptr = bptr + offset
-          offset += key_len
-
-          min_len = key_len < klen ? key_len : klen
-          cmp = min_len > 0 ? ekptr.memcmp(kptr, min_len) : 0
-          cmp = key_len <=> klen if cmp == 0
-
-          if cmp == 0
-            if flags == SSTable::FLAG_TOMBSTONE
-              return {true, nil}
-            else
-              return {true, copy_slice(Slice.new(bptr + offset, val_len))}
-            end
-          elsif cmp > 0
-            return {false, nil}
+          pos = offset + SSTable::V1_ENTRY_HEADER_SIZE
+          if key_len < 0 || val_len < 0 || pos.to_i64 + key_len.to_i64 + val_len.to_i64 > len.to_i64
+            raise IO::Error.new("Corrupted SSTable v1 block in #{@path}: truncated entry")
           end
-
-          offset += val_len
-          i += 1_u32
+          entry_key = Slice.new(bptr + pos, key_len)
+          pos += key_len
+          v1_val : Bytes? = flags == SSTable::FLAG_TOMBSTONE ? nil : Slice.new(bptr + pos, val_len)
+          {entry_key, v1_val, 0_u64, pos + val_len}
+        else
+          if offset + SSTable::V2_ENTRY_HEADER_SIZE > len
+            raise IO::Error.new("Corrupted SSTable v2 block in #{@path}: truncated header")
+          end
+          flags = bptr[offset]
+          seq = IO::ByteFormat::LittleEndian.decode(UInt64, Slice.new(bptr + offset + 1, 8))
+          key_len = decode_u32_le(bptr + offset + 9).to_i32
+          val_len = decode_u32_le(bptr + offset + 13).to_i32
+          pos = offset + SSTable::V2_ENTRY_HEADER_SIZE
+          if key_len < 0 || val_len < 0 || pos.to_i64 + key_len.to_i64 + val_len.to_i64 > len.to_i64
+            raise IO::Error.new("Corrupted SSTable v2 block in #{@path}: truncated entry")
+          end
+          entry_key = Slice.new(bptr + pos, key_len)
+          pos += key_len
+          v2_val : Bytes? = flags == SSTable::FLAG_TOMBSTONE ? nil : Slice.new(bptr + pos, val_len)
+          {entry_key, v2_val, seq, pos + val_len}
         end
-        {false, nil}
       end
 
-      private def extract_last_key(bptr : Pointer(UInt8), count : UInt32) : Bytes
+      private def extract_last_key_v1(block_bytes : Bytes, count : UInt32) : Bytes
+        bptr = block_bytes.to_unsafe
+        len = block_bytes.size
         offset = 0
-        last_kptr = bptr
-        last_klen = 0
+        last_k = Bytes.empty
         count.times do
+          if offset + SSTable::V1_ENTRY_HEADER_SIZE > len
+            raise IO::Error.new("Corrupted SSTable v1 last block in #{@path}")
+          end
           key_len = decode_u32_le(bptr + offset + 1).to_i32
           val_len = decode_u32_le(bptr + offset + 5).to_i32
-          offset += SSTable::ENTRY_HEADER_SIZE
-          last_kptr = bptr + offset
-          last_klen = key_len
+          offset += SSTable::V1_ENTRY_HEADER_SIZE
+          if key_len < 0 || val_len < 0 || offset.to_i64 + key_len.to_i64 + val_len.to_i64 > len.to_i64
+            raise IO::Error.new("Corrupted SSTable v1 last block entry in #{@path}")
+          end
+          last_k = Slice.new(bptr + offset, key_len)
           offset += key_len + val_len
         end
-        copy_slice(Slice.new(last_kptr, last_klen))
+        copy_slice(last_k)
+      end
+
+      private def extract_last_key_v2(block_bytes : Bytes, count : UInt32) : Bytes
+        bptr = block_bytes.to_unsafe
+        len = block_bytes.size
+        offset = 0
+        last_k = Bytes.empty
+        count.times do
+          if offset + SSTable::V2_ENTRY_HEADER_SIZE > len
+            raise IO::Error.new("Corrupted SSTable v2 last block in #{@path}")
+          end
+          key_len = decode_u32_le(bptr + offset + 9).to_i32
+          val_len = decode_u32_le(bptr + offset + 13).to_i32
+          offset += SSTable::V2_ENTRY_HEADER_SIZE
+          if key_len < 0 || val_len < 0 || offset.to_i64 + key_len.to_i64 + val_len.to_i64 > len.to_i64
+            raise IO::Error.new("Corrupted SSTable v2 last block entry in #{@path}")
+          end
+          last_k = Slice.new(bptr + offset, key_len)
+          offset += key_len + val_len
+        end
+        copy_slice(last_k)
       end
 
       @[AlwaysInline]
@@ -726,14 +1353,34 @@ module Querious
         {% end %}
       end
 
-      private def decode_index(bytes : Bytes) : Array(SSTable::IndexEntry)
-        raise IO::Error.new("Truncated SSTable index") if bytes.size < 4
+      private def decode_index(raw : Bytes, fsize : Int64, verify_crc : Bool) : Array(SSTable::IndexEntry)
+        bytes = if verify_crc
+                  if raw.size < 8
+                    raise IO::Error.new("Truncated SSTable v2 index in #{@path}")
+                  end
+                  payload = raw[0, raw.size - 4]
+                  stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, raw[raw.size - 4, 4])
+                  unless Digest::CRC32.checksum(payload) == stored_crc
+                    raise IO::Error.new("Corrupted SSTable index CRC32 in #{@path}")
+                  end
+                  payload
+                else
+                  if raw.size < 4
+                    raise IO::Error.new("Truncated SSTable index in #{@path}")
+                  end
+                  raw
+                end
+
         count = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4]).to_i32
         offset = 4
         entries = Array(SSTable::IndexEntry).new(count)
         count.times do
+          raise IO::Error.new("Truncated SSTable index entry in #{@path}") if offset + 4 > bytes.size
           key_len = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[offset, 4]).to_i32
           offset += 4
+          if key_len < 0 || offset.to_i64 + key_len.to_i64 + 16_i64 > bytes.size.to_i64
+            raise IO::Error.new("Corrupted SSTable index entry bounds in #{@path}")
+          end
           first_key = copy_slice(bytes[offset, key_len])
           offset += key_len
           block_offset = IO::ByteFormat::LittleEndian.decode(UInt64, bytes[offset, 8])
@@ -742,9 +1389,44 @@ module Querious
           offset += 4
           entry_count = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[offset, 4])
           offset += 4
+
+          if block_offset.to_i64 + block_size.to_i64 > fsize
+            raise IO::Error.new("SSTable index block extends past EOF in #{@path}")
+          end
           entries << SSTable::IndexEntry.new(first_key, block_offset, block_size, entry_count)
         end
         entries
+      end
+
+      private def decode_range_tombstones(raw : Bytes) : Array(RangeTombstone)
+        if raw.size < 8
+          raise IO::Error.new("Truncated SSTable range tombstone block in #{@path}")
+        end
+        payload = raw[0, raw.size - 4]
+        stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, raw[raw.size - 4, 4])
+        unless Digest::CRC32.checksum(payload) == stored_crc
+          raise IO::Error.new("Corrupted SSTable range tombstone CRC32 in #{@path}")
+        end
+
+        count = IO::ByteFormat::LittleEndian.decode(UInt32, payload[0, 4]).to_i32
+        offset = 4
+        result = Array(RangeTombstone).new(count)
+        count.times do
+          raise IO::Error.new("Truncated range tombstone header in #{@path}") if offset + 16 > payload.size
+          seq = IO::ByteFormat::LittleEndian.decode(UInt64, payload[offset, 8])
+          sk_len = IO::ByteFormat::LittleEndian.decode(UInt32, payload[offset + 8, 4]).to_i32
+          ek_len = IO::ByteFormat::LittleEndian.decode(UInt32, payload[offset + 12, 4]).to_i32
+          offset += 16
+          if sk_len < 0 || ek_len < 0 || offset.to_i64 + sk_len.to_i64 + ek_len.to_i64 > payload.size.to_i64
+            raise IO::Error.new("Corrupted range tombstone payload in #{@path}")
+          end
+          sk = copy_slice(payload[offset, sk_len])
+          offset += sk_len
+          ek = copy_slice(payload[offset, ek_len])
+          offset += ek_len
+          result << RangeTombstone.new(sk, ek, seq)
+        end
+        result
       end
 
       @[AlwaysInline]
