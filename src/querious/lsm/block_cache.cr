@@ -33,9 +33,9 @@ module Querious
       @head : Node? = nil # LRU
       @tail : Node? = nil # MRU
       @used_bytes : Int64 = 0_i64
-      @hits = Atomic(Int64).new(0_i64)
-      @misses = Atomic(Int64).new(0_i64)
-      @evictions = Atomic(Int64).new(0_i64)
+      @hits : Int64 = 0_i64
+      @misses : Int64 = 0_i64
+      @evictions : Int64 = 0_i64
 
       def initialize(@capacity_bytes : Int64 = DEFAULT_CAPACITY_BYTES)
         raise ArgumentError.new("capacity_bytes must be non-negative, got #{@capacity_bytes}") if @capacity_bytes < 0_i64
@@ -50,15 +50,15 @@ module Querious
       end
 
       def hits : Int64
-        @hits.get
+        @mutex.synchronize { @hits }
       end
 
       def misses : Int64
-        @misses.get
+        @mutex.synchronize { @misses }
       end
 
       def evictions : Int64
-        @evictions.get
+        @mutex.synchronize { @evictions }
       end
 
       def enabled? : Bool
@@ -71,11 +71,11 @@ module Querious
         @mutex.synchronize do
           if node = @entries[key]?
             touch_locked(node)
-            @hits.add(1_i64)
+            @hits += 1_i64
             return node.data
           end
+          @misses += 1_i64
         end
-        @misses.add(1_i64)
         nil
       end
 
@@ -173,7 +173,7 @@ module Querious
         @entries.delete(node.key)
         unlink_locked(node)
         @used_bytes -= node.data.size.to_i64
-        @evictions.add(1_i64)
+        @evictions += 1_i64
       end
     end
   end

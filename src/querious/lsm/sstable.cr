@@ -546,13 +546,24 @@ module Querious
 
         while bidx < cnt
           load_block(bidx)
-          # Find first entry in block with key >= target
-          i = 0
           n = @entry_offsets.size
-          while i < n
-            position_at(i)
-            return if LSM.compare_bytes(@cur_key, target) >= 0
-            i += 1
+          if n > 0
+            # Binary search within the block comparing key slices directly
+            lo = 0
+            hi = n
+            offs = @entry_offsets.to_unsafe
+            while lo < hi
+              mid = lo + ((hi - lo) >> 1)
+              if LSM.compare_bytes(@reader.decode_key_at(@block_bytes, offs[mid]), target) < 0
+                lo = mid + 1
+              else
+                hi = mid
+              end
+            end
+            if lo < n
+              position_at(lo)
+              return
+            end
           end
           bidx += 1
         end
@@ -577,11 +588,23 @@ module Querious
 
         while bidx >= 0
           load_block(bidx)
-          i = @entry_offsets.size - 1
-          while i >= 0
-            position_at(i)
-            return if LSM.compare_bytes(@cur_key, target) <= 0
-            i -= 1
+          n = @entry_offsets.size
+          if n > 0
+            lo = 0
+            hi = n
+            offs = @entry_offsets.to_unsafe
+            while lo < hi
+              mid = lo + ((hi - lo) >> 1)
+              if LSM.compare_bytes(@reader.decode_key_at(@block_bytes, offs[mid]), target) <= 0
+                lo = mid + 1
+              else
+                hi = mid
+              end
+            end
+            if lo > 0
+              position_at(lo - 1)
+              return
+            end
           end
           bidx -= 1
         end
@@ -830,6 +853,13 @@ module Querious
         end
       end
 
+      # Fast path for `LSM::Engine` which already holds the engine lock (preventing
+      # concurrent close/unmap) and has already verified `key_in_range?(key)`.
+      protected def get_at_with_hashes_fast(key : Bytes, h1 : UInt64, h2 : UInt64, read_seq : UInt64 = UInt64::MAX) : {Bool, Bytes?, UInt64}
+        return {false, nil, 0_u64} unless @bloom_filter.might_contain_hashes?(h1, h2)
+        lookup_in_blocks(key, read_seq)
+      end
+
       # Creates a lazy block-at-a-time streaming iterator over this SSTable.
       def iterator : SSTableIterator
         SSTableIterator.new(self)
@@ -909,6 +939,154 @@ module Querious
             break if done
             block_idx += 1
           end
+        end
+      end
+
+      # Fast zero-virtual-dispatch streaming scan for single-SSTable iterators
+      # (caller must hold a reader pin). Yields live `{key_slice, val_slice}`
+      # visible at `read_seq`, deduplicating MVCC versions and skipping tombstones.
+      protected def each_live_entry_fast(
+        start_key : Bytes?,
+        end_key : Bytes?,
+        end_inclusive : Bool,
+        read_seq : UInt64,
+        & : Bytes, Bytes ->
+      ) : Nil
+        return if @index.empty?
+
+        if sk = start_key
+          return if LSM.compare_bytes(sk, @last_key) > 0
+        end
+        if ek = end_key
+          cmp = LSM.compare_bytes(@first_key, ek)
+          return if end_inclusive ? cmp > 0 : cmp >= 0
+        end
+
+        if @format_version != SSTable::FORMAT_VERSION_V2
+          last_k : Bytes? = nil
+          emitted = false
+          each_entry_with_seq(start_key, end_key, end_inclusive) do |k, v, s|
+            if lk = last_k
+              if LSM.compare_bytes(k, lk) == 0
+                next if emitted
+              else
+                last_k = k
+                emitted = false
+              end
+            else
+              last_k = k
+              emitted = false
+            end
+            if s <= read_seq
+              emitted = true
+              yield k, v if v
+            end
+          end
+          return
+        end
+
+        block_idx = if sk = start_key
+                      idx = find_block_for_key(sk)
+                      idx < 0 ? 0 : idx
+                    else
+                      0
+                    end
+
+        idx_ptr = @index.to_unsafe
+        idx_size = @index.size
+        check_start = !start_key.nil?
+        sk_ptr = start_key ? start_key.to_unsafe : Pointer(UInt8).null
+        sk_len = start_key ? start_key.size : 0
+        has_end = !end_key.nil?
+        ek_ptr = end_key ? end_key.to_unsafe : Pointer(UInt8).null
+        ek_len = end_key ? end_key.size : 0
+
+        while block_idx < idx_size
+          meta = idx_ptr[block_idx]
+          if has_end
+            fk = meta.first_key
+            cmp = LSM.compare_bytes(fk, end_key.not_nil!)
+            break if end_inclusive ? cmp > 0 : cmp >= 0
+          end
+
+          block_bytes = read_verified_block_unlocked(meta)
+          bptr = block_bytes.to_unsafe
+          blen = block_bytes.size
+          count = meta.entry_count
+          offset = 0
+          done = false
+          has_last = false
+          last_kptr = Pointer(UInt8).null
+          last_klen = 0
+          emitted = false
+          i = 0_u32
+
+          while i < count
+            if offset + SSTable::V2_ENTRY_HEADER_SIZE > blen
+              raise IO::Error.new("Corrupted SSTable v2 block in #{@path}: truncated header")
+            end
+            klen = decode_u32_le(bptr + offset + 9).to_i32
+            vlen = decode_u32_le(bptr + offset + 13).to_i32
+            pos = offset + SSTable::V2_ENTRY_HEADER_SIZE
+            next_off = pos + klen + vlen
+            if klen < 0 || vlen < 0 || next_off > blen
+              raise IO::Error.new("Corrupted SSTable v2 block in #{@path}: truncated entry")
+            end
+
+            kptr = bptr + pos
+
+            if check_start
+              min_l = klen < sk_len ? klen : sk_len
+              scmp = min_l > 0 ? kptr.memcmp(sk_ptr, min_l) : 0
+              scmp = klen <=> sk_len if scmp == 0
+              if scmp < 0
+                offset = next_off
+                i += 1_u32
+                next
+              end
+              check_start = false
+            end
+
+            if has_end
+              min_l = klen < ek_len ? klen : ek_len
+              ecmp = min_l > 0 ? kptr.memcmp(ek_ptr, min_l) : 0
+              ecmp = klen <=> ek_len if ecmp == 0
+              if end_inclusive ? ecmp > 0 : ecmp >= 0
+                done = true
+                break
+              end
+            end
+
+            if has_last && klen == last_klen && (klen == 0 || kptr.memcmp(last_kptr, klen) == 0)
+              if emitted
+                offset = next_off
+                i += 1_u32
+                next
+              end
+            else
+              has_last = true
+              last_kptr = kptr
+              last_klen = klen
+              emitted = false
+            end
+
+            eseq = decode_u64_le(bptr + offset + 1)
+            if eseq <= read_seq
+              emitted = true
+              if bptr[offset] != SSTable::FLAG_TOMBSTONE
+                k_slice = klen > 0 ? Slice.new(kptr, klen) : Bytes.empty
+                v_slice = vlen > 0 ? Slice.new(kptr + klen, vlen) : Bytes.empty
+                yield k_slice, v_slice
+              end
+            end
+
+            offset = next_off
+            i += 1_u32
+          end
+
+          break if done
+          check_start = false
+          block_idx += 1
         end
       end
 
@@ -1003,6 +1181,18 @@ module Querious
       protected def decode_entry_at(block_bytes : Bytes, offset : Int32) : {Bytes, Bytes?, UInt64}
         k, v, seq, _ = decode_entry_and_advance(block_bytes, offset)
         {k, v, seq}
+      end
+
+      @[AlwaysInline]
+      protected def decode_key_at(block_bytes : Bytes, offset : Int32) : Bytes
+        bptr = block_bytes.to_unsafe
+        if @format_version == SSTable::FORMAT_VERSION_V1
+          klen = decode_u32_le(bptr + offset + 1).to_i32
+          Slice.new(bptr + offset + SSTable::V1_ENTRY_HEADER_SIZE, klen)
+        else
+          klen = decode_u32_le(bptr + offset + 9).to_i32
+          Slice.new(bptr + offset + SSTable::V2_ENTRY_HEADER_SIZE, klen)
+        end
       end
 
       private def with_reader_pin(&)
@@ -1245,6 +1435,52 @@ module Querious
       end
 
       private def scan_block_bytes(block_bytes : Bytes, count : UInt32, key : Bytes, read_seq : UInt64) : {Bool, Bytes?, UInt64}
+        if @format_version == SSTable::FORMAT_VERSION_V2
+          bptr = block_bytes.to_unsafe
+          len = block_bytes.size
+          kptr = key.to_unsafe
+          ksize = key.size
+          offset = 0
+          i = 0_u32
+          while i < count
+            if offset + SSTable::V2_ENTRY_HEADER_SIZE > len
+              raise IO::Error.new("Corrupted SSTable v2 block in #{@path}: truncated header")
+            end
+            ek_len = decode_u32_le(bptr + offset + 9).to_i32
+            ev_len = decode_u32_le(bptr + offset + 13).to_i32
+            pos = offset + SSTable::V2_ENTRY_HEADER_SIZE
+            next_off = pos + ek_len + ev_len
+            if ek_len < 0 || ev_len < 0 || next_off > len
+              raise IO::Error.new("Corrupted SSTable v2 block in #{@path}: truncated entry")
+            end
+
+            ek_ptr = bptr + pos
+            min_l = ek_len < ksize ? ek_len : ksize
+            cmp = min_l > 0 ? ek_ptr.memcmp(kptr, min_l) : 0
+            cmp = ek_len <=> ksize if cmp == 0
+
+            if cmp == 0
+              eseq = decode_u64_le(bptr + offset + 1)
+              if eseq <= read_seq
+                flags = bptr[offset]
+                if flags == SSTable::FLAG_TOMBSTONE
+                  return {true, nil, eseq}
+                else
+                  val_out = Bytes.new(ev_len)
+                  val_out.to_unsafe.copy_from(ek_ptr + ek_len, ev_len) if ev_len > 0
+                  return {true, val_out, eseq}
+                end
+              end
+            elsif cmp > 0
+              return {false, nil, 0_u64}
+            end
+
+            offset = next_off
+            i += 1_u32
+          end
+          return {false, nil, 0_u64}
+        end
+
         offset = 0
         i = 0_u32
         while i < count
@@ -1288,7 +1524,7 @@ module Querious
             raise IO::Error.new("Corrupted SSTable v2 block in #{@path}: truncated header")
           end
           flags = bptr[offset]
-          seq = IO::ByteFormat::LittleEndian.decode(UInt64, Slice.new(bptr + offset + 1, 8))
+          seq = decode_u64_le(bptr + offset + 1)
           key_len = decode_u32_le(bptr + offset + 9).to_i32
           val_len = decode_u32_le(bptr + offset + 13).to_i32
           pos = offset + SSTable::V2_ENTRY_HEADER_SIZE
@@ -1350,6 +1586,15 @@ module Querious
           IO::ByteFormat::LittleEndian.decode(UInt32, Slice.new(ptr, 4))
         {% else %}
           ptr.as(Pointer(UInt32)).value
+        {% end %}
+      end
+
+      @[AlwaysInline]
+      private def decode_u64_le(ptr : Pointer(UInt8)) : UInt64
+        {% if flag?(:big_endian) %}
+          IO::ByteFormat::LittleEndian.decode(UInt64, Slice.new(ptr, 8))
+        {% else %}
+          ptr.as(Pointer(UInt64)).value
         {% end %}
       end
 
