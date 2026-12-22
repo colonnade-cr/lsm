@@ -1,4 +1,5 @@
 require "digest/crc32"
+require "sync"
 {% if flag?(:unix) %}
   require "c/sys/mman"
 {% end %}
@@ -698,8 +699,8 @@ module Querious
       @block_cache : BlockCache?
       @mmap_ptr : Pointer(UInt8) = Pointer(UInt8).null
       @mmap_size : LibC::SizeT = 0_u64
-      @io_mutex = Mutex.new
-      @state_mutex = Mutex.new
+      @io_mutex = Sync::Mutex.new
+      @state_mutex = Sync::Mutex.new
       @active_readers : Int32 = 0
       @close_requested : Bool = false
       @resources_freed : Bool = false

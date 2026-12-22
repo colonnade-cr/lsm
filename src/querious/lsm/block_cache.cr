@@ -1,3 +1,5 @@
+require "sync"
+
 module Querious
   module LSM
     # Thread-safe bounded-byte LRU cache for verified, decompressed SSTable data
@@ -27,7 +29,7 @@ module Querious
 
       getter capacity_bytes : Int64
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @entries = Hash(CacheKey, Node).new
       @by_table = Hash(UInt64, Array(CacheKey)).new
       @head : Node? = nil # LRU

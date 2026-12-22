@@ -373,11 +373,11 @@ end
 
 describe Querious::LSM::LsmTable do
   it "persists rows across reopen, supports batch inserts, and executes SQL SELECT/WHERE/GROUP BY with zero leaks" do
-    schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-      Querious::Columnar::Field.new("dept", Querious::Columnar::DataType.utf8_view, nullable: false),
-      Querious::Columnar::Field.new("salary", Querious::Columnar::DataType.float64, nullable: false),
-      Querious::Columnar::Field.new("active", Querious::Columnar::DataType.boolean, nullable: true),
+    schema = Arrow::Schema.new([
+      Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("dept", Arrow::DataType.utf8_view, nullable: false),
+      Arrow::Field.new("salary", Arrow::DataType.float64, nullable: false),
+      Arrow::Field.new("active", Arrow::DataType.boolean, nullable: true),
     ])
 
     with_temp_dir do |dir|
@@ -391,11 +391,11 @@ describe Querious::LSM::LsmTable do
           table.upsert([4_i64, "sales", 110.0, nil])
 
           # Insert a columnar RecordBatch via RowEncoder
-          ids = Querious::Columnar::Int64Array.from_values([5_i64, 6_i64], pool: pool)
-          depts = Querious::Columnar::Utf8ViewArray.from_values(["eng", "ops"], pool: pool)
-          salaries = Querious::Columnar::Float64Array.from_values([180.0, 95.0], pool: pool)
-          actives = Querious::Columnar::BooleanArray.from_nullable([true, true], pool: pool)
-          batch = Querious::Columnar::RecordBatch.new(schema, [ids, depts, salaries, actives] of Querious::Columnar::ColumnArray)
+          ids = Arrow::Int64Array.from_values([5_i64, 6_i64], pool: pool)
+          depts = Arrow::Utf8ViewArray.from_values(["eng", "ops"], pool: pool)
+          salaries = Arrow::Float64Array.from_values([180.0, 95.0], pool: pool)
+          actives = Arrow::BooleanArray.from_nullable([true, true], pool: pool)
+          batch = Arrow::RecordBatch.new(schema, [ids, depts, salaries, actives] of Arrow::ColumnArray)
           begin
             table.insert_batch(batch, pool: pool).should eq(2_i64)
           ensure
@@ -428,8 +428,8 @@ describe Querious::LSM::LsmTable do
             out_ids = [] of Int64
             out_sals = [] of Float64
             batches.each do |b|
-              id_col = b["id"].as(Querious::Columnar::Int64Array)
-              sal_col = b["salary"].as(Querious::Columnar::Float64Array)
+              id_col = b["id"].as(Arrow::Int64Array)
+              sal_col = b["salary"].as(Arrow::Float64Array)
               b.row_count.times do |r|
                 idx = b.selection.try(&.[](r).to_i32) || r
                 out_ids << id_col[idx].not_nil!
@@ -449,9 +449,9 @@ describe Querious::LSM::LsmTable do
             total_rows.should eq(1)
             b = pk_batches.find { |x| x.row_count > 0 }.not_nil!
             idx = b.selection.try(&.[](0).to_i32) || 0
-            b["id"].as(Querious::Columnar::Int64Array)[idx].should eq(5_i64)
-            b["dept"].as(Querious::Columnar::Utf8ViewArray)[idx].should eq("eng")
-            b["salary"].as(Querious::Columnar::Float64Array)[idx].should eq(180.0)
+            b["id"].as(Arrow::Int64Array)[idx].should eq(5_i64)
+            b["dept"].as(Arrow::Utf8ViewArray)[idx].should eq("eng")
+            b["salary"].as(Arrow::Float64Array)[idx].should eq(180.0)
           ensure
             pk_batches.each(&.release)
           end
@@ -463,9 +463,9 @@ describe Querious::LSM::LsmTable do
           begin
             results = [] of {String, Int64, Float64}
             agg_batches.each do |b|
-              dept_col = b["dept"].as(Querious::Columnar::Utf8ViewArray)
-              cnt_col = b["cnt"].as(Querious::Columnar::Int64Array)
-              sum_col = b["total_salary"].as(Querious::Columnar::Float64Array)
+              dept_col = b["dept"].as(Arrow::Utf8ViewArray)
+              cnt_col = b["cnt"].as(Arrow::Int64Array)
+              sum_col = b["total_salary"].as(Arrow::Float64Array)
               b.row_count.times do |r|
                 idx = b.selection.try(&.[](r).to_i32) || r
                 results << {dept_col[idx].not_nil!, cnt_col[idx].not_nil!, sum_col[idx].not_nil!}
@@ -492,7 +492,7 @@ describe Querious::LSM::LsmTable do
           begin
             range_ids = [] of Int64
             range_batches.each do |b|
-              col = b["id"].as(Querious::Columnar::Int64Array)
+              col = b["id"].as(Arrow::Int64Array)
               b.row_count.times do |r|
                 idx = b.selection.try(&.[](r).to_i32) || r
                 range_ids << col[idx].not_nil!
@@ -510,19 +510,19 @@ describe Querious::LSM::LsmTable do
   end
 
   it "preserves signed integer primary-key ordering and supports filtered RecordBatch inserts with zero leaks" do
-    schema = Querious::Columnar::Schema.new([
-      Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
-      Querious::Columnar::Field.new("label", Querious::Columnar::DataType.utf8_view, nullable: false),
+    schema = Arrow::Schema.new([
+      Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+      Arrow::Field.new("label", Arrow::DataType.utf8_view, nullable: false),
     ])
 
     with_temp_dir do |dir|
       with_checked_pool do |pool|
         table = Querious::LSM::LsmTable.open(dir, schema, "k")
         begin
-          ks = Querious::Columnar::Int64Array.from_values([10_i64, -50_i64, 0_i64, -1_i64, 999_i64], pool: pool)
-          labels = Querious::Columnar::Utf8ViewArray.from_values(["ten", "neg50", "zero", "neg1", "skip_me"], pool: pool)
-          sel = Querious::Columnar::SelectionVector.from_indices([0_u32, 1_u32, 2_u32, 3_u32], pool: pool)
-          batch = Querious::Columnar::RecordBatch.new(schema, [ks, labels] of Querious::Columnar::ColumnArray, selection: sel)
+          ks = Arrow::Int64Array.from_values([10_i64, -50_i64, 0_i64, -1_i64, 999_i64], pool: pool)
+          labels = Arrow::Utf8ViewArray.from_values(["ten", "neg50", "zero", "neg1", "skip_me"], pool: pool)
+          sel = Arrow::SelectionVector.from_indices([0_u32, 1_u32, 2_u32, 3_u32], pool: pool)
+          batch = Arrow::RecordBatch.new(schema, [ks, labels] of Arrow::ColumnArray, selection: sel)
           begin
             table.insert_batch(batch, pool: pool).should eq(4_i64)
           ensure
@@ -538,8 +538,8 @@ describe Querious::LSM::LsmTable do
           begin
             rows = [] of {Int64, String}
             batches.each do |b|
-              k_col = b["k"].as(Querious::Columnar::Int64Array)
-              l_col = b["label"].as(Querious::Columnar::Utf8ViewArray)
+              k_col = b["k"].as(Arrow::Int64Array)
+              l_col = b["label"].as(Arrow::Utf8ViewArray)
               b.row_count.times do |r|
                 idx = b.selection.try(&.[](r).to_i32) || r
                 rows << {k_col[idx].not_nil!, l_col[idx].not_nil!}

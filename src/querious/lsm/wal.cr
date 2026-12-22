@@ -1,4 +1,5 @@
 require "digest/crc32"
+require "sync"
 {% if flag?(:unix) %}
   require "c/sys/mman"
   require "c/unistd"
@@ -77,7 +78,7 @@ module Querious
       getter? closed : Bool = false
 
       @file : File
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @write_buf : Bytes = Bytes.new(4096)
       @write_pos : Int64 = 0_i64
       @mmap_ptr : Pointer(UInt8) = Pointer(UInt8).null

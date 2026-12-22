@@ -1,3 +1,4 @@
+require "sync"
 require "./bloom_filter"
 require "./block_cache"
 require "./manifest"
@@ -760,12 +761,15 @@ module Querious
     # until `#release` is called.
     class Snapshot
       getter seq : UInt64
-      getter? released : Bool = false
 
       @engine : Engine
-      @mutex = Mutex.new
+      @released = Atomic(Bool).new(false)
 
       protected def initialize(@engine : Engine, @seq : UInt64)
+      end
+
+      def released? : Bool
+        @released.get
       end
 
       def finalize : Nil
@@ -796,16 +800,12 @@ module Querious
       end
 
       def release : Nil
-        should_unreg = @mutex.synchronize do
-          return if @released
-          @released = true
-          true
-        end
-        @engine.release_snapshot_seq(@seq) if should_unreg
+        return if @released.swap(true)
+        @engine.release_snapshot_seq(@seq)
       end
 
       private def ensure_active! : Nil
-        raise IO::Error.new("LSM::Snapshot has been released") if @released
+        raise IO::Error.new("LSM::Snapshot has been released") if @released.get
       end
     end
 
@@ -1405,7 +1405,8 @@ module Querious
       getter block_cache : BlockCache
       getter l0_compaction_trigger : Int32
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
+      @snapshots_mutex = Sync::Mutex.new
       @memtable = MemTable.new
       @levels = [[] of LevelTable] # @levels[0] = L0 (newest-first), @levels[1+] = sorted non-overlapping
       @next_sst_id : UInt64 = 1_u64
@@ -1467,28 +1468,28 @@ module Querious
 
       # Returns the current highest assigned sequence number.
       def latest_sequence : UInt64
-        @mutex.synchronize { @seq }
+        @mutex.read { @seq }
       end
 
       # Inserts or overwrites `key` with `value`, durably logging to WAL first.
       # Automatically flushes the MemTable when `memtable_limit` is reached.
       def put(key : Bytes, value : Bytes) : Nil
-        @mutex.synchronize do
+        @mutex.write do
           ensure_open!
           @wal.append_unlocked(WriteAheadLog::Op::Put, key, value)
           @seq += 1_u64
-          @memtable.put(key, value, seq: @seq, keep_history: !@active_snapshots.empty?)
+          @memtable.put(key, value, seq: @seq, keep_history: has_active_snapshots?)
           flush_locked if @memtable.byte_size >= @memtable_limit
         end
       end
 
       # Writes a tombstone for `key`, durably logging to WAL first.
       def delete(key : Bytes) : Nil
-        @mutex.synchronize do
+        @mutex.write do
           ensure_open!
           @wal.append_unlocked(WriteAheadLog::Op::Delete, key, Bytes.empty)
           @seq += 1_u64
-          @memtable.delete(key, seq: @seq, keep_history: !@active_snapshots.empty?)
+          @memtable.delete(key, seq: @seq, keep_history: has_active_snapshots?)
           flush_locked if @memtable.byte_size >= @memtable_limit
         end
       end
@@ -1496,7 +1497,7 @@ module Querious
       # Writes a durable range tombstone deleting all keys in `[start_key, end_key)`.
       def delete_range(start_key : Bytes, end_key : Bytes) : Nil
         return if LSM.compare_bytes(start_key, end_key) >= 0
-        @mutex.synchronize do
+        @mutex.write do
           ensure_open!
           @wal.append_unlocked(WriteAheadLog::Op::DeleteRange, start_key, end_key)
           @seq += 1_u64
@@ -1510,10 +1511,10 @@ module Querious
       def write(batch : WriteBatch) : Nil
         return if batch.empty?
         encoded = batch.encoded_slice
-        @mutex.synchronize do
+        @mutex.write do
           ensure_open!
           @wal.append_unlocked(WriteAheadLog::Op::Batch, Bytes.empty, encoded)
-          keep_hist = !@active_snapshots.empty?
+          keep_hist = has_active_snapshots?
           @memtable.reserve_additional(batch.size)
           batch.each_op do |kind, key, val|
             @seq += 1_u64
@@ -1537,7 +1538,7 @@ module Querious
 
       # MVCC point lookup returning the latest live value visible at `read_seq`.
       def get_at(key : Bytes, read_seq : UInt64) : Bytes?
-        @mutex.synchronize do
+        @mutex.read do
           ensure_open!
           get_at_locked(key, read_seq)
         end
@@ -1545,10 +1546,10 @@ module Querious
 
       # Creates a consistent point-in-time MVCC `Snapshot`. Caller must call `#release`.
       def snapshot : Snapshot
-        @mutex.synchronize do
+        @mutex.read do
           ensure_open!
           snap_seq = @seq
-          @active_snapshots << snap_seq
+          @snapshots_mutex.synchronize { @active_snapshots << snap_seq }
           Snapshot.new(self, snap_seq)
         end
       end
@@ -1570,19 +1571,19 @@ module Querious
         end_inclusive : Bool = false,
         read_seq : UInt64? = nil,
       ) : Iterator
-        @mutex.synchronize do
-          ensure_open!
-          effective_seq : UInt64
-          owned_snap : Snapshot? = nil
-          if rs = read_seq
-            effective_seq = rs
-          else
-            effective_seq = @seq
-            @active_snapshots << effective_seq
-            owned_snap = Snapshot.new(self, effective_seq)
-          end
+        owned_snap : Snapshot? = nil
+        begin
+          @mutex.read do
+            ensure_open!
+            effective_seq : UInt64
+            if rs = read_seq
+              effective_seq = rs
+            else
+              effective_seq = @seq
+              @snapshots_mutex.synchronize { @active_snapshots << effective_seq }
+              owned_snap = Snapshot.new(self, effective_seq)
+            end
 
-          begin
             mem_entries = if @memtable.empty?
                             [] of {Bytes, Bytes?, UInt64}
                           else
@@ -1627,10 +1628,10 @@ module Querious
               read_seq: effective_seq,
               owned_snapshot: owned_snap,
             )
-          rescue ex
-            owned_snap.try(&.release)
-            raise ex
           end
+        rescue ex
+          owned_snap.try(&.release)
+          raise ex
         end
       end
 
@@ -1666,7 +1667,7 @@ module Querious
       # the `MANIFEST` + `CURRENT`, truncates the WAL, and triggers automatic
       # leveled compaction if L0 exceeds `l0_compaction_trigger`.
       def flush : Nil
-        @mutex.synchronize do
+        @mutex.write do
           ensure_open!
           flush_locked
         end
@@ -1677,7 +1678,7 @@ module Querious
       # SSTable, atomically commits `MANIFEST` + `CURRENT`, and deletes obsolete
       # `.sst` files.
       def compact : Nil
-        @mutex.synchronize do
+        @mutex.write do
           ensure_open!
           flush_locked(trigger_auto_compact: false) unless @memtable.empty?
           all_tables = collect_all_tables_newest_first
@@ -1705,7 +1706,7 @@ module Querious
 
       # Returns the total number of live on-disk SSTable files across all levels.
       def sstable_count : Int32
-        @mutex.synchronize do
+        @mutex.read do
           total = 0
           @levels.each { |lvl| total += lvl.size }
           total
@@ -1714,7 +1715,7 @@ module Querious
 
       # Returns the number of SSTable files at a specific level (0 = L0, 1 = L1, ...).
       def level_sstable_count(level : Int32) : Int32
-        @mutex.synchronize do
+        @mutex.read do
           return 0 if level < 0 || level >= @levels.size
           @levels[level].size
         end
@@ -1722,23 +1723,23 @@ module Querious
 
       # Returns the number of active levels currently populated.
       def level_count : Int32
-        @mutex.synchronize { @levels.size }
+        @mutex.read { @levels.size }
       end
 
       # Returns the current approximate MemTable size in bytes.
       def memtable_bytes : Int64
-        @mutex.synchronize { @memtable.byte_size }
+        @mutex.read { @memtable.byte_size }
       end
 
       # Returns the number of entries (puts + tombstones) in the active MemTable.
       def memtable_size : Int32
-        @mutex.synchronize { @memtable.size }
+        @mutex.read { @memtable.size }
       end
 
       # Flushes the active MemTable cleanly and closes the WAL and all SSTables.
       # Idempotent.
       def close : Nil
-        @mutex.synchronize do
+        @mutex.write do
           return if @closed
           begin
             flush_locked(trigger_auto_compact: false) unless @memtable.empty?
@@ -1751,11 +1752,16 @@ module Querious
       end
 
       protected def release_snapshot_seq(seq : UInt64) : Nil
-        @mutex.synchronize do
+        @snapshots_mutex.synchronize do
           if idx = @active_snapshots.index(seq)
             @active_snapshots.delete_at(idx)
           end
         end
+      end
+
+      @[AlwaysInline]
+      private def has_active_snapshots? : Bool
+        @snapshots_mutex.synchronize { !@active_snapshots.empty? }
       end
 
       private def ensure_open! : Nil
@@ -2086,7 +2092,7 @@ module Querious
         is_bottom_level : Bool,
         split_output : Bool,
       ) : Array(LevelTable)
-        snaps = @active_snapshots.dup.sort!
+        snaps = @snapshots_mutex.synchronize { @active_snapshots.dup }.sort!
         min_snap_seq = snaps.empty? ? UInt64::MAX : snaps[0]
 
         # Collect all range tombstones from inputs

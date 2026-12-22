@@ -8,7 +8,7 @@ module Querious
     module KeyCodec
       extend self
 
-      def encode_scalar(value : ScalarValue | ScalarValue::RawValue, data_type : Columnar::DataType) : Bytes
+      def encode_scalar(value : ScalarValue | ScalarValue::RawValue, data_type : Arrow::DataType) : Bytes
         scalar = ScalarValue.from(value).cast_to(data_type)
         raw = scalar.value
         raise ArgumentError.new("Primary key value cannot be null") if raw.nil?
@@ -34,11 +34,11 @@ module Querious
         when .uint64?
           encode_be64(raw.as(UInt64))
         when .float32?
-          bits = Columnar::RowEncoder.canonical_f32_bits(raw.as(Float32))
+          bits = Arrow::RowEncoder.canonical_f32_bits(raw.as(Float32))
           ordered = (bits & 0x8000_0000_u32) != 0_u32 ? ~bits : (bits ^ 0x8000_0000_u32)
           encode_be32(ordered)
         when .float64?
-          bits = Columnar::RowEncoder.canonical_f64_bits(raw.as(Float64))
+          bits = Arrow::RowEncoder.canonical_f64_bits(raw.as(Float64))
           ordered = (bits & 0x8000_0000_0000_0000_u64) != 0_u64 ? ~bits : (bits ^ 0x8000_0000_0000_0000_u64)
           encode_be64(ordered)
         when .utf8_view?
@@ -52,37 +52,37 @@ module Querious
         end
       end
 
-      def encode_from_column(col : Columnar::ColumnArray, row : Int32) : Bytes
+      def encode_from_column(col : Arrow::ColumnArray, row : Int32) : Bytes
         raise ArgumentError.new("Primary key value at row #{row} cannot be null") if col.null?(row)
 
         case col
-        when Columnar::BooleanArray
+        when Arrow::BooleanArray
           Bytes[col.raw_value(row) ? 1_u8 : 0_u8]
-        when Columnar::Int8Array
+        when Arrow::Int8Array
           encode_u8(col.raw_value(row).unsafe_as(UInt8) ^ 0x80_u8)
-        when Columnar::Int16Array
+        when Arrow::Int16Array
           encode_be16(col.raw_value(row).unsafe_as(UInt16) ^ 0x8000_u16)
-        when Columnar::Int32Array
+        when Arrow::Int32Array
           encode_be32(col.raw_value(row).unsafe_as(UInt32) ^ 0x8000_0000_u32)
-        when Columnar::Int64Array
+        when Arrow::Int64Array
           encode_be64(col.raw_value(row).unsafe_as(UInt64) ^ 0x8000_0000_0000_0000_u64)
-        when Columnar::UInt8Array
+        when Arrow::UInt8Array
           encode_u8(col.raw_value(row))
-        when Columnar::UInt16Array
+        when Arrow::UInt16Array
           encode_be16(col.raw_value(row))
-        when Columnar::UInt32Array
+        when Arrow::UInt32Array
           encode_be32(col.raw_value(row))
-        when Columnar::UInt64Array
+        when Arrow::UInt64Array
           encode_be64(col.raw_value(row))
-        when Columnar::Float32Array
-          bits = Columnar::RowEncoder.canonical_f32_bits(col.raw_value(row))
+        when Arrow::Float32Array
+          bits = Arrow::RowEncoder.canonical_f32_bits(col.raw_value(row))
           ordered = (bits & 0x8000_0000_u32) != 0_u32 ? ~bits : (bits ^ 0x8000_0000_u32)
           encode_be32(ordered)
-        when Columnar::Float64Array
-          bits = Columnar::RowEncoder.canonical_f64_bits(col.raw_value(row))
+        when Arrow::Float64Array
+          bits = Arrow::RowEncoder.canonical_f64_bits(col.raw_value(row))
           ordered = (bits & 0x8000_0000_0000_0000_u64) != 0_u64 ? ~bits : (bits ^ 0x8000_0000_0000_0000_u64)
           encode_be64(ordered)
-        when Columnar::Utf8ViewArray
+        when Arrow::Utf8ViewArray
           src = col.raw_bytes(row)
           buf = Bytes.new(src.size)
           src.copy_to(buf) unless src.empty?
@@ -119,12 +119,12 @@ module Querious
       end
     end
 
-    # Single-row binary codec wire-compatible with `Columnar::RowEncoder`.
+    # Single-row binary codec wire-compatible with `Arrow::RowEncoder`.
     module RowCodec
       extend self
 
       # Encodes typed scalar row values into canonical `RowEncoder` wire bytes.
-      def encode_row(schema : Columnar::Schema, values : Array(ScalarValue)) : Bytes
+      def encode_row(schema : Arrow::Schema, values : Array(ScalarValue)) : Bytes
         unless values.size == schema.size
           raise SchemaError.new("Row has #{values.size} values, expected #{schema.size} for schema #{schema}")
         end
@@ -154,9 +154,9 @@ module Querious
           when .uint32? then io.write_bytes(raw.as(UInt32), IO::ByteFormat::LittleEndian)
           when .uint64? then io.write_bytes(raw.as(UInt64), IO::ByteFormat::LittleEndian)
           when .float32?
-            io.write_bytes(Columnar::RowEncoder.canonical_f32_bits(raw.as(Float32)), IO::ByteFormat::LittleEndian)
+            io.write_bytes(Arrow::RowEncoder.canonical_f32_bits(raw.as(Float32)), IO::ByteFormat::LittleEndian)
           when .float64?
-            io.write_bytes(Columnar::RowEncoder.canonical_f64_bits(raw.as(Float64)), IO::ByteFormat::LittleEndian)
+            io.write_bytes(Arrow::RowEncoder.canonical_f64_bits(raw.as(Float64)), IO::ByteFormat::LittleEndian)
           when .boolean?
             io.write_byte(raw.as(Bool) ? 1_u8 : 0_u8)
           when .utf8_view?
@@ -175,7 +175,7 @@ module Querious
       end
 
       # Decodes a single `RowEncoder`-encoded byte slice into `Array(ScalarValue::RawValue)`.
-      def decode_row(schema : Columnar::Schema, bytes : Bytes) : Array(ScalarValue::RawValue)
+      def decode_row(schema : Arrow::Schema, bytes : Bytes) : Array(ScalarValue::RawValue)
         result = Array(ScalarValue::RawValue).new(schema.size)
         pos = 0
         schema.fields.each do |field|
@@ -238,21 +238,21 @@ module Querious
     # Durable SQL-queryable `TableProvider` backed by `LSM::Engine`.
     #
     # Stores typed columnar rows keyed by a designated primary-key column using
-    # order-preserving binary keys and `Columnar::RowEncoder`-compatible row
+    # order-preserving binary keys and `Arrow::RowEncoder`-compatible row
     # payloads. Supports point upserts/deletes/lookups, columnar `RecordBatch`
     # ingestion, compaction, crash recovery, and zero-leak SQL queries via
     # `Session`.
     class LsmTable
       include TableProvider
 
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter primary_key : String
       getter primary_key_index : Int32
       getter engine : Engine
 
       def self.open(
         dir : String,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         primary_key : String,
         memtable_limit : Int64 = Engine::DEFAULT_MEMTABLE_LIMIT,
         block_size : Int32 = SSTable::DEFAULT_BLOCK_SIZE,
@@ -270,7 +270,7 @@ module Querious
       end
 
       def initialize(
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @primary_key : String,
         @engine : Engine,
       )
@@ -278,7 +278,7 @@ module Querious
       end
 
       def initialize(
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @primary_key : String,
         dir : String,
         memtable_limit : Int64 = Engine::DEFAULT_MEMTABLE_LIMIT,
@@ -296,7 +296,7 @@ module Querious
         )
       end
 
-      def primary_key_type : Columnar::DataType
+      def primary_key_type : Arrow::DataType
         @schema[@primary_key_index].data_type
       end
 
@@ -334,10 +334,10 @@ module Querious
       end
 
       # Inserts or updates every logical row of a columnar `RecordBatch` using
-      # `Columnar::RowEncoder`. Deterministically releases temporary off-GC buffers.
+      # `Arrow::RowEncoder`. Deterministically releases temporary off-GC buffers.
       def insert_batch(
-        batch : Columnar::RecordBatch,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        batch : Arrow::RecordBatch,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
       ) : Int64
         unless batch.column_count == @schema.size
           raise SchemaError.new("Batch has #{batch.column_count} columns, expected #{@schema.size}")
@@ -352,7 +352,7 @@ module Querious
 
         return 0_i64 if batch.empty?
 
-        encoded = Columnar::RowEncoder.encode(batch.columns, batch.physical_row_count, pool)
+        encoded = Arrow::RowEncoder.encode(batch.columns, batch.physical_row_count, pool)
         begin
           pk_col = batch.columns[@primary_key_index]
           count = 0_i64
@@ -445,15 +445,15 @@ module Querious
     # columnar `RecordBatch`es onto `context.memory_pool`.
     class LsmScanExec < ExecutionPlan
       getter table : LsmTable
-      getter full_schema : Columnar::Schema
-      getter schema : Columnar::Schema
+      getter full_schema : Arrow::Schema
+      getter schema : Arrow::Schema
       getter projection : Array(Int32)?
       getter filters : Array(LogicalExpr)
       getter fetch : Int64?
 
       def initialize(
         @table : LsmTable,
-        @full_schema : Columnar::Schema,
+        @full_schema : Arrow::Schema,
         @projection : Array(Int32)? = nil,
         @filters : Array(LogicalExpr) = [] of LogicalExpr,
         @fetch : Int64? = nil,
@@ -603,14 +603,14 @@ module Querious
       end
 
       private class LsmScanStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
-        @full_schema : Columnar::Schema
-        @full_types : Array(Columnar::DataType)
+        @full_schema : Arrow::Schema
+        @full_types : Array(Arrow::DataType)
         @projection : Array(Int32)?
         @rows : Array(Bytes)
         @fetch : Int64?
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @batch_size : Int32
         @cancellation : CancellationToken
         @cursor = 0
@@ -619,12 +619,12 @@ module Querious
         @closed = false
 
         def initialize(
-          @full_schema : Columnar::Schema,
-          @schema : Columnar::Schema,
+          @full_schema : Arrow::Schema,
+          @schema : Arrow::Schema,
           @projection : Array(Int32)?,
           @rows : Array(Bytes),
           @fetch : Int64?,
-          @pool : Columnar::MemoryPool,
+          @pool : Arrow::MemoryPool,
           @batch_size : Int32,
           @cancellation : CancellationToken,
         )
@@ -666,12 +666,12 @@ module Querious
           @closed = true
         end
 
-        private def decode_chunk(start_idx : Int32, count : Int32) : Columnar::RecordBatch
+        private def decode_chunk(start_idx : Int32, count : Int32) : Arrow::RecordBatch
           total_bytes = 0
           count.times { |i| total_bytes += @rows[start_idx + i].size }
 
-          data_buf = Columnar::AlignedBuffer.allocate(Math.max(1, total_bytes), pool: @pool, zero: false)
-          offsets_buf = Columnar::AlignedBuffer.allocate((count + 1) * sizeof(UInt32), pool: @pool, zero: false)
+          data_buf = Arrow::AlignedBuffer.allocate(Math.max(1, total_bytes), pool: @pool, zero: false)
+          offsets_buf = Arrow::AlignedBuffer.allocate((count + 1) * sizeof(UInt32), pool: @pool, zero: false)
 
           begin
             off_ptr = offsets_buf.as_ptr(UInt32)
@@ -686,7 +686,7 @@ module Querious
             end
             off_ptr[count] = write_pos.to_u32
 
-            cols = Columnar::RowEncoder.decode(
+            cols = Arrow::RowEncoder.decode(
               data_buf.data_ptr,
               off_ptr,
               count,
@@ -695,7 +695,7 @@ module Querious
             )
 
             full_batch = begin
-              Columnar::RecordBatch.new(@full_schema, cols, count)
+              Arrow::RecordBatch.new(@full_schema, cols, count)
             rescue ex
               cols.each(&.release)
               raise ex
