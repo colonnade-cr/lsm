@@ -1,5 +1,4 @@
 require "querious-engine"
-require "./engine"
 
 module Querious
   module LSM

@@ -133,7 +133,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
         raw[raw.size - 1] ^= 0xFF_u8
         File.write(man_path, raw)
 
-        expect_raises(IO::Error, /CRC32/) do
+        expect_raises(Querious::LSM::CorruptionError, /CRC32/) do
           Querious::LSM::Engine.new(dir)
         end
       end
@@ -175,7 +175,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
         File.write(bad_data_path, bad_data)
         reader = Querious::LSM::SSTableReader.open(bad_data_path)
         begin
-          expect_raises(IO::Error, /CRC32/) do
+          expect_raises(Querious::LSM::CorruptionError, /CRC32/) do
             reader.get("k00".to_slice)
           end
         ensure
@@ -189,7 +189,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
         bad_idx[idx_off + 2] ^= 0xAA_u8
         bad_idx_path = File.join(dir, "bad_idx.sst")
         File.write(bad_idx_path, bad_idx)
-        expect_raises(IO::Error, /index CRC32/) do
+        expect_raises(Querious::LSM::CorruptionError, /index CRC32/) do
           Querious::LSM::SSTableReader.open(bad_idx_path)
         end
 
@@ -199,7 +199,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
         bad_bloom[bloom_off + 1] ^= 0xAA_u8
         bad_bloom_path = File.join(dir, "bad_bloom.sst")
         File.write(bad_bloom_path, bad_bloom)
-        expect_raises(IO::Error, /Bloom filter CRC32/) do
+        expect_raises(Querious::LSM::CorruptionError, /Bloom filter CRC32/) do
           Querious::LSM::SSTableReader.open(bad_bloom_path)
         end
       end

@@ -36,7 +36,7 @@ describe Querious::LSM::BloomFilter do
     restored.num_hashes.should eq(bf.num_hashes)
     keys.each { |k| restored.might_contain?(k).should be_true }
 
-    expect_raises(ArgumentError) do
+    expect_raises(Querious::LSM::CorruptionError) do
       Querious::LSM::BloomFilter.from_bytes(Bytes[1, 2, 3])
     end
 
@@ -198,7 +198,7 @@ describe Querious::LSM::SSTable do
       corrupt_path = File.join(dir, "corrupt.sst")
       File.write(corrupt_path, raw)
 
-      expect_raises(IO::Error) do
+      expect_raises(Querious::LSM::CorruptionError) do
         Querious::LSM::SSTableReader.open(corrupt_path)
       end
     end
@@ -366,7 +366,7 @@ describe Querious::LSM::Engine do
         engine.close # Idempotent close
       end
 
-      expect_raises(IO::Error) { engine.get("anything".to_slice) }
+      expect_raises(Querious::LSM::Error) { engine.get("anything".to_slice) }
     end
   end
 end

@@ -338,7 +338,7 @@ module LsmInteropValidator
     sst_path = File.join(corrupt_dir, sst_files.first)
     original_bytes = File.read(sst_path).to_slice.dup
 
-    # 1. Corrupt a byte inside the first data block payload -> Engine read MUST raise IO::Error (CRC32)
+    # 1. Corrupt a byte inside the first data block payload -> Engine read MUST raise CorruptionError (CRC32)
     bad_data = original_bytes.dup
     bad_data[24] ^= 0x5A_u8
     File.write(sst_path, bad_data)
@@ -348,15 +348,15 @@ module LsmInteropValidator
     begin
       begin
         reopened.get("ckey_0000".to_slice)
-      rescue ex : IO::Error
+      rescue ex : Querious::LSM::CorruptionError
         data_rejected = true
       end
     ensure
       reopened.close
     end
-    assert!(data_rejected, "Corrupted SSTable data block did NOT raise IO::Error on read!")
+    assert!(data_rejected, "Corrupted SSTable data block did NOT raise CorruptionError on read!")
 
-    # 2. Restore original, corrupt a byte inside the SSTable footer -> Engine open MUST raise IO::Error
+    # 2. Restore original, corrupt a byte inside the SSTable footer -> Engine open MUST raise CorruptionError
     bad_footer = original_bytes.dup
     bad_footer[bad_footer.size - 8] ^= 0xA5_u8
     File.write(sst_path, bad_footer)
@@ -365,12 +365,12 @@ module LsmInteropValidator
     begin
       e = Querious::LSM::Engine.new(corrupt_dir, fsync: true)
       e.close
-    rescue ex : IO::Error
+    rescue ex : Querious::LSM::CorruptionError
       footer_rejected = true
     end
-    assert!(footer_rejected, "Corrupted SSTable footer did NOT raise IO::Error on open!")
+    assert!(footer_rejected, "Corrupted SSTable footer did NOT raise CorruptionError on open!")
 
-    # 3. Restore original, corrupt a byte inside the index block -> Engine open MUST raise IO::Error
+    # 3. Restore original, corrupt a byte inside the index block -> Engine open MUST raise CorruptionError
     footer = original_bytes[original_bytes.size - Querious::LSM::SSTable::V2_FOOTER_SIZE, Querious::LSM::SSTable::V2_FOOTER_SIZE]
     idx_off = IO::ByteFormat::LittleEndian.decode(UInt64, footer[0, 8]).to_i32
     bad_idx = original_bytes.dup
@@ -381,10 +381,10 @@ module LsmInteropValidator
     begin
       e = Querious::LSM::Engine.new(corrupt_dir, fsync: true)
       e.close
-    rescue ex : IO::Error
+    rescue ex : Querious::LSM::CorruptionError
       idx_rejected = true
     end
-    assert!(idx_rejected, "Corrupted SSTable index block did NOT raise IO::Error on open!")
+    assert!(idx_rejected, "Corrupted SSTable index block did NOT raise CorruptionError on open!")
 
     # 4. Restore original -> Engine reopens cleanly and all 80 keys match
     File.write(sst_path, original_bytes)
