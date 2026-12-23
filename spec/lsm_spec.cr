@@ -36,7 +36,7 @@ describe Querious::LSM::BloomFilter do
     restored.num_hashes.should eq(bf.num_hashes)
     keys.each { |k| restored.might_contain?(k).should be_true }
 
-    expect_raises(Querious::LSM::CorruptionError) do
+    expect_raises(::BloomFilter::CorruptionError) do
       Querious::LSM::BloomFilter.from_bytes(Bytes[1, 2, 3])
     end
 
