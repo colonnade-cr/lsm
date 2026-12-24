@@ -7,6 +7,14 @@ module Querious
     module KeyCodec
       extend self
 
+      # Encodes a scalar primary-key `value` of `data_type` into an order-preserving byte slice.
+      # Raises `ArgumentError` if `value` is null.
+      #
+      # ```
+      # k1 = Querious::LSM::KeyCodec.encode_scalar(-5_i64, Arrow::DataType.int64)
+      # k2 = Querious::LSM::KeyCodec.encode_scalar(5_i64, Arrow::DataType.int64)
+      # Querious::LSM.compare_bytes(k1, k2) < 0 # => true
+      # ```
       def encode_scalar(value : ScalarValue | ScalarValue::RawValue, data_type : Arrow::DataType) : Bytes
         scalar = ScalarValue.from(value).cast_to(data_type)
         raw = scalar.value
@@ -51,6 +59,8 @@ module Querious
         end
       end
 
+      # Encodes the non-null primary-key value at `row` of `col` into an order-preserving byte slice.
+      # Raises `ArgumentError` if `col.null?(row)` is `true`.
       def encode_from_column(col : Arrow::ColumnArray, row : Int32) : Bytes
         raise ArgumentError.new("Primary key value at row #{row} cannot be null") if col.null?(row)
 
@@ -255,9 +265,13 @@ module Querious
     class LsmTable
       include TableProvider
 
+      # Arrow schema describing all columns stored in this table.
       getter schema : Arrow::Schema
+      # Name of the designated primary-key column.
       getter primary_key : String
+      # Zero-based column index of `#primary_key` in `#schema`.
       getter primary_key_index : Int32
+      # Underlying `LSM::Engine` storing primary-key-indexed rows.
       getter engine : Engine
 
       # Opens (or creates) an `Engine` at `dir` and wraps it as an `LsmTable`.
@@ -280,6 +294,7 @@ module Querious
         new(schema, primary_key, engine)
       end
 
+      # Wraps an existing `LSM::Engine` with `schema` and `primary_key`.
       def initialize(
         @schema : Arrow::Schema,
         @primary_key : String,
@@ -288,6 +303,7 @@ module Querious
         @primary_key_index = @schema.index_of(@primary_key)
       end
 
+      # Opens (or creates) an `LSM::Engine` at `dir` for a table with `schema` and `primary_key`.
       def initialize(
         @schema : Arrow::Schema,
         @primary_key : String,
@@ -307,10 +323,12 @@ module Querious
         )
       end
 
+      # Returns the `Arrow::DataType` of the designated primary-key column.
       def primary_key_type : Arrow::DataType
         @schema[@primary_key_index].data_type
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
@@ -429,6 +447,8 @@ module Querious
         end
       end
 
+      # Builds a physical `LsmScanExec` plan with optional column `projection`,
+      # pushed-down primary-key `filters`, and row limit `fetch`.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -458,13 +478,20 @@ module Querious
     # Physical `ExecutionPlan` scanning an `LsmTable` and materializing fresh
     # columnar `RecordBatch`es onto `context.memory_pool`.
     class LsmScanExec < ExecutionPlan
+      # Source `LsmTable` being scanned.
       getter table : LsmTable
+      # Unprojected full schema of `#table`.
       getter full_schema : Arrow::Schema
+      # Output Arrow schema after applying `#projection`.
       getter schema : Arrow::Schema
+      # Optional column projection indices applied to decoded batches.
       getter projection : Array(Int32)?
+      # Pushed-down filter expressions inspected for primary-key point/range bounds.
       getter filters : Array(LogicalExpr)
+      # Optional maximum row limit pushed down to the scan stream.
       getter fetch : Int64?
 
+      # Creates a physical scan operator over `table` with optional `projection`, `filters`, and `fetch`.
       def initialize(
         @table : LsmTable,
         @full_schema : Arrow::Schema,
@@ -479,14 +506,18 @@ module Querious
                   end
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array because `LsmScanExec` is a leaf scan operator.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes partition `0`, performing a primary-key point lookup or range scan
+      # when filters permit and streaming freshly decoded `Arrow::RecordBatch` chunks.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("LsmScanExec only has 1 partition, got #{partition}") unless partition == 0
 
@@ -503,6 +534,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable `EXPLAIN` description of this LSM scan to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["LsmScanExec: pk=#{@table.primary_key}"]
         if proj = @projection
@@ -749,13 +781,19 @@ module Querious
     class LsmStateStore
       include Querious::StateStore
 
-      COMMIT_PREFIX     = "c:".to_slice
+      # Key prefix for durable epoch commit markers (`"c:"`).
+      COMMIT_PREFIX = "c:".to_slice
+      # Exclusive upper bound key for scanning all commit markers (`"c;"`).
       COMMIT_PREFIX_END = "c;".to_slice
-      SNAP_PREFIX       = "s:".to_slice
-      SNAP_PREFIX_END   = "s;".to_slice
+      # Key prefix for operator partition snapshot payloads (`"s:"`).
+      SNAP_PREFIX = "s:".to_slice
+      # Exclusive upper bound key for scanning all snapshot payloads (`"s;"`).
+      SNAP_PREFIX_END = "s;".to_slice
 
+      # Underlying `LSM::Engine` storing checkpoint snapshots and commit markers.
       getter engine : Engine
 
+      # Opens (or creates) an `LSM::Engine` at `dir` for durable checkpoint storage.
       def initialize(
         dir : String,
         memtable_limit : Int64 = Engine::DEFAULT_MEMTABLE_LIMIT,
@@ -772,9 +810,11 @@ module Querious
         )
       end
 
+      # Wraps an existing `LSM::Engine` as a streaming checkpoint `StateStore`.
       def initialize(@engine : Engine)
       end
 
+      # Returns the filesystem directory backing the underlying `LSM::Engine`.
       def dir : String
         @engine.dir
       end
