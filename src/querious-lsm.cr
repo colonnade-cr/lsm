@@ -2,6 +2,26 @@ require "lsm"
 require "querious-engine"
 
 module Querious
+  # Embedded Log-Structured Merge-Tree (LSM) storage engine (re-exported from
+  # `algo-cr/lsm`) together with Querious SQL (`LsmTable`, `LsmScanExec`) and
+  # durable streaming checkpoint (`LsmStateStore`) adapters.
+  #
+  # ```
+  # require "querious-lsm"
+  #
+  # schema = Arrow::Schema.new([
+  #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+  #   Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+  # ])
+  # table = Querious::LSM::LsmTable.open("/tmp/users-lsm", schema, primary_key: "id")
+  # table.upsert({1_i64, "alice"})
+  #
+  # session = Querious::Session.new
+  # session.register_table("users", table)
+  # batches = session.collect(session.sql("SELECT id, name FROM users WHERE id = 1"))
+  # batches.each(&.release)
+  # table.close
+  # ```
   module LSM
     alias Error = ::Lsm::Error
     alias CorruptionError = ::Lsm::CorruptionError

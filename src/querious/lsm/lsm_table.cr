@@ -241,6 +241,17 @@ module Querious
     # payloads. Supports point upserts/deletes/lookups, columnar `RecordBatch`
     # ingestion, compaction, crash recovery, and zero-leak SQL queries via
     # `Session`.
+    #
+    # ```
+    # schema = Arrow::Schema.new([
+    #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+    #   Arrow::Field.new("score", Arrow::DataType.float64, nullable: false),
+    # ])
+    # table = Querious::LSM::LsmTable.open("/tmp/scores-lsm", schema, primary_key: "id")
+    # table.upsert({10_i64, 98.5})
+    # table.get_row(10_i64) # => [10_i64, 98.5]
+    # table.close
+    # ```
     class LsmTable
       include TableProvider
 
@@ -249,6 +260,7 @@ module Querious
       getter primary_key_index : Int32
       getter engine : Engine
 
+      # Opens (or creates) an `Engine` at `dir` and wraps it as an `LsmTable`.
       def self.open(
         dir : String,
         schema : Arrow::Schema,
@@ -389,14 +401,17 @@ module Querious
         RowCodec.decode_row(@schema, raw)
       end
 
+      # Flushes the active memtable to an immutable L0 SSTable.
       def flush : Nil
         @engine.flush
       end
 
+      # Triggers leveled compaction across SSTable levels.
       def compact : Nil
         @engine.compact
       end
 
+      # Flushes and closes the underlying `LSM::Engine`.
       def close : Nil
         @engine.close
       end
@@ -723,6 +738,14 @@ module Querious
     # Key namespace layout (big-endian epoch for lexicographical range queries):
     # - Commit markers: `"c:" + be64(epoch)` -> `be64(epoch)`
     # - Snapshots:      `"s:" + be64(epoch) + be32(op_len) + op_bytes + be32(partition)` -> `payload`
+    #
+    # ```
+    # store = Querious::LSM::LsmStateStore.new("/tmp/querious-checkpoints")
+    # store.put(1_u64, "agg_1", 0, Bytes[1, 2, 3])
+    # store.commit_epoch(1_u64)
+    # store.latest_epoch # => 1_u64
+    # store.close
+    # ```
     class LsmStateStore
       include Querious::StateStore
 
@@ -756,30 +779,36 @@ module Querious
         @engine.dir
       end
 
+      # Persists an operator partition snapshot `payload` for `epoch`.
       def put(epoch : UInt64, operator_id : String, partition : Int32, payload : Bytes) : Nil
         @engine.put(snapshot_key(epoch, operator_id, partition), payload)
       end
 
+      # Reads the persisted snapshot payload for `(epoch, operator_id, partition)`, or `nil`.
       def get(epoch : UInt64, operator_id : String, partition : Int32) : Bytes?
         @engine.get(snapshot_key(epoch, operator_id, partition))
       end
 
+      # Records `epoch` as durably committed.
       def commit_epoch(epoch : UInt64) : Nil
         val = Bytes.new(8)
         IO::ByteFormat::BigEndian.encode(epoch, val)
         @engine.put(commit_key(epoch), val)
       end
 
+      # Returns the highest committed checkpoint epoch, or `nil` if none exist.
       def latest_epoch : UInt64?
         entries = @engine.scan(COMMIT_PREFIX, COMMIT_PREFIX_END)
         return nil if entries.empty?
         decode_commit_epoch(entries.last[0])
       end
 
+      # Returns all committed epochs in ascending order.
       def committed_epochs : Array(UInt64)
         @engine.scan(COMMIT_PREFIX, COMMIT_PREFIX_END).map { |k, _| decode_commit_epoch(k) }
       end
 
+      # Lists all `{operator_id, partition}` pairs stored under `epoch`.
       def list_snapshots(epoch : UInt64) : Array({String, Int32})
         start_k = epoch_snap_prefix(epoch)
         end_k = epoch == UInt64::MAX ? SNAP_PREFIX_END : epoch_snap_prefix(epoch + 1_u64)
@@ -789,6 +818,7 @@ module Querious
         end
       end
 
+      # Deletes all snapshot payloads and commit markers strictly older than `epoch`.
       def prune_before(epoch : UInt64) : Nil
         snap_end = epoch_snap_prefix(epoch)
         @engine.scan(SNAP_PREFIX, snap_end).each do |k, _|
@@ -801,14 +831,17 @@ module Querious
         end
       end
 
+      # Flushes the active memtable to an immutable L0 SSTable.
       def flush : Nil
         @engine.flush
       end
 
+      # Triggers leveled compaction across SSTable levels.
       def compact : Nil
         @engine.compact
       end
 
+      # Flushes and closes the underlying `LSM::Engine`.
       def close : Nil
         @engine.close
       end
