@@ -1,6 +1,6 @@
-require "querious-engine"
+require "colonnade-engine"
 
-module Querious
+module Colonnade
   module LSM
     # Order-preserving binary primary-key codec so unsigned `memcmp` over
     # encoded keys matches SQL ascending order across all scalar types.
@@ -11,9 +11,9 @@ module Querious
       # Raises `ArgumentError` if `value` is null.
       #
       # ```
-      # k1 = Querious::LSM::KeyCodec.encode_scalar(-5_i64, Arrow::DataType.int64)
-      # k2 = Querious::LSM::KeyCodec.encode_scalar(5_i64, Arrow::DataType.int64)
-      # Querious::LSM.compare_bytes(k1, k2) < 0 # => true
+      # k1 = Colonnade::LSM::KeyCodec.encode_scalar(-5_i64, Arrow::DataType.int64)
+      # k2 = Colonnade::LSM::KeyCodec.encode_scalar(5_i64, Arrow::DataType.int64)
+      # Colonnade::LSM.compare_bytes(k1, k2) < 0 # => true
       # ```
       def encode_scalar(value : ScalarValue | ScalarValue::RawValue, data_type : Arrow::DataType) : Bytes
         scalar = ScalarValue.from(value).cast_to(data_type)
@@ -257,7 +257,7 @@ module Querious
     #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
     #   Arrow::Field.new("score", Arrow::DataType.float64, nullable: false),
     # ])
-    # table = Querious::LSM::LsmTable.open("/tmp/scores-lsm", schema, primary_key: "id")
+    # table = Colonnade::LSM::LsmTable.open("/tmp/scores-lsm", schema, primary_key: "id")
     # table.upsert({10_i64, 98.5})
     # table.get_row(10_i64) # => [10_i64, 98.5]
     # table.close
@@ -772,14 +772,14 @@ module Querious
     # - Snapshots:      `"s:" + be64(epoch) + be32(op_len) + op_bytes + be32(partition)` -> `payload`
     #
     # ```
-    # store = Querious::LSM::LsmStateStore.new("/tmp/querious-checkpoints")
+    # store = Colonnade::LSM::LsmStateStore.new("/tmp/colonnade-checkpoints")
     # store.put(1_u64, "agg_1", 0, Bytes[1, 2, 3])
     # store.commit_epoch(1_u64)
     # store.latest_epoch # => 1_u64
     # store.close
     # ```
     class LsmStateStore
-      include Querious::StateStore
+      include Colonnade::StateStore
 
       # Key prefix for durable epoch commit markers (`"c:"`).
       COMMIT_PREFIX = "c:".to_slice

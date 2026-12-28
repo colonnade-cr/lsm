@@ -1,22 +1,22 @@
 require "lsm"
-require "querious-engine"
+require "colonnade-engine"
 
-module Querious
+module Colonnade
   # Embedded Log-Structured Merge-Tree (LSM) storage engine (re-exported from
-  # `algo-cr/lsm`) together with Querious SQL (`LsmTable`, `LsmScanExec`) and
+  # `algo-cr/lsm`) together with Colonnade SQL (`LsmTable`, `LsmScanExec`) and
   # durable streaming checkpoint (`LsmStateStore`) adapters.
   #
   # ```
-  # require "querious-lsm"
+  # require "colonnade-lsm"
   #
   # schema = Arrow::Schema.new([
   #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
   #   Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
   # ])
-  # table = Querious::LSM::LsmTable.open("/tmp/users-lsm", schema, primary_key: "id")
+  # table = Colonnade::LSM::LsmTable.open("/tmp/users-lsm", schema, primary_key: "id")
   # table.upsert({1_i64, "alice"})
   #
-  # session = Querious::Session.new
+  # session = Colonnade::Session.new
   # session.register_table("users", table)
   # batches = session.collect(session.sql("SELECT id, name FROM users WHERE id = 1"))
   # batches.each(&.release)
@@ -65,7 +65,7 @@ module Querious
     # Lexicographically compares two unsigned byte slices `a` and `b`, returning `< 0`, `0`, or `> 0`.
     #
     # ```
-    # Querious::LSM.compare_bytes("a".to_slice, "b".to_slice) # => -1
+    # Colonnade::LSM.compare_bytes("a".to_slice, "b".to_slice) # => -1
     # ```
     @[AlwaysInline]
     def self.compare_bytes(a : Bytes, b : Bytes) : Int32
@@ -76,7 +76,7 @@ module Querious
     # or returns `nil` if `prefix` consists solely of `0xFF` bytes.
     #
     # ```
-    # Querious::LSM.prefix_upper_bound("user:".to_slice) # => Bytes[117, 115, 101, 114, 59]
+    # Colonnade::LSM.prefix_upper_bound("user:".to_slice) # => Bytes[117, 115, 101, 114, 59]
     # ```
     def self.prefix_upper_bound(prefix : Bytes) : Bytes?
       ::Lsm.prefix_upper_bound(prefix)
@@ -89,4 +89,4 @@ module Querious
   end
 end
 
-require "./querious/lsm/lsm_table"
+require "./colonnade/lsm/lsm_table"
