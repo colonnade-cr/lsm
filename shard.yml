@@ -1,4 +1,4 @@
-name: querious-lsm
+name: colonnade-lsm
 version: 0.1.0
 
 authors:
@@ -6,7 +6,7 @@ authors:
 
 description: |
   Embedded pure-Crystal Write-Ahead Log (WAL) + Log-Structured Merge-Tree (LSM)
-  storage engine, SQL-queryable LsmTable, and durable LsmStateStore for Querious.
+  storage engine, SQL-queryable LsmTable, and durable LsmStateStore for Colonnade.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -15,6 +15,6 @@ dependencies:
   lsm:
     github: algo-cr/lsm
     version: ~> 1.0.0
-  querious-engine:
-    github: querious-cr/engine
+  colonnade-engine:
+    github: colonnade-cr/engine
     branch: main

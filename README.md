@@ -1,6 +1,6 @@
-# querious-lsm
+# colonnade-lsm
 
-Embedded pure-Crystal Log-Structured Merge-Tree (LSM) storage engine for [Querious](https://github.com/querious-cr/querious)—comparable to Rust's `rocksdb` / `fjall` / `slate-db` embedded engines, tightly integrated with Querious SQL (`LsmTable`) and streaming operator checkpointing (`LsmStateStore`).
+Embedded pure-Crystal Log-Structured Merge-Tree (LSM) storage engine for [Colonnade](https://github.com/colonnade-cr/colonnade)—comparable to Rust's `rocksdb` / `fjall` / `slate-db` embedded engines, tightly integrated with Colonnade SQL (`LsmTable`) and streaming operator checkpointing (`LsmStateStore`).
 
 ## Features
 
@@ -11,11 +11,11 @@ Embedded pure-Crystal Log-Structured Merge-Tree (LSM) storage engine for [Querio
 
 ## Architecture / Built On
 
-`querious-lsm` wraps the standalone [`algo-cr/lsm`](https://github.com/algo-cr/lsm) shard. All core LSM engine types (`Engine`, `MemTable`, `WriteAheadLog`, `SSTableWriter`, `SSTableReader`, `BloomFilter`, `BlockCache`, `Manifest`, `Snapshot`, `Iterator`, `WriteBatch`, etc.) are re-exported as `::Lsm::*` aliases under `Querious::LSM`, while `querious-lsm` adds the Querious SQL & streaming storage adapters:
+`colonnade-lsm` wraps the standalone [`algo-cr/lsm`](https://github.com/algo-cr/lsm) shard. All core LSM engine types (`Engine`, `MemTable`, `WriteAheadLog`, `SSTableWriter`, `SSTableReader`, `BloomFilter`, `BlockCache`, `Manifest`, `Snapshot`, `Iterator`, `WriteBatch`, etc.) are re-exported as `::Lsm::*` aliases under `Colonnade::LSM`, while `colonnade-lsm` adds the Colonnade SQL & streaming storage adapters:
 
-- `Querious::LSM::KeyCodec` and `Querious::LSM::RowCodec` — order-preserving primary-key encoding and `Arrow::RowEncoder`-compatible row serialization
-- `Querious::LSM::LsmTable` & `Querious::LSM::LsmScanExec` — durable SQL `TableProvider` with `RecordBatch` ingestion and primary-key equality/range pushdown
-- `Querious::LSM::LsmStateStore` — disk-backed `Querious::StateStore` for streaming operator checkpointing
+- `Colonnade::LSM::KeyCodec` and `Colonnade::LSM::RowCodec` — order-preserving primary-key encoding and `Arrow::RowEncoder`-compatible row serialization
+- `Colonnade::LSM::LsmTable` & `Colonnade::LSM::LsmScanExec` — durable SQL `TableProvider` with `RecordBatch` ingestion and primary-key equality/range pushdown
+- `Colonnade::LSM::LsmStateStore` — disk-backed `Colonnade::StateStore` for streaming operator checkpointing
 
 ## Installation
 
@@ -23,8 +23,8 @@ Add this to your application's `shard.yml`:
 
 ```yaml
 dependencies:
-  querious-lsm:
-    github: querious-cr/lsm
+  colonnade-lsm:
+    github: colonnade-cr/lsm
     branch: main
 ```
 
@@ -33,10 +33,10 @@ dependencies:
 ## Quick Example
 
 ```crystal
-require "querious-lsm"
+require "colonnade-lsm"
 
 # 1. Direct key-value Engine usage
-engine = Querious::LSM::Engine.new("/tmp/querious-lsm-demo")
+engine = Colonnade::LSM::Engine.new("/tmp/colonnade-lsm-demo")
 engine.put("user:1".to_slice, "alice".to_slice)
 engine.put("user:2".to_slice, "bob".to_slice)
 
@@ -50,11 +50,11 @@ schema = Arrow::Schema.new([
   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
   Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
 ])
-table = Querious::LSM::LsmTable.open("/tmp/querious-lsm-table", schema, primary_key: "id")
+table = Colonnade::LSM::LsmTable.open("/tmp/colonnade-lsm-table", schema, primary_key: "id")
 table.upsert({1_i64, "alice"})
 table.upsert({2_i64, "bob"})
 
-session = Querious::Session.new
+session = Colonnade::Session.new
 session.register_table("users", table)
 batches = session.collect(session.sql("SELECT id, name FROM users WHERE id = 1"))
 batches.each(&.release)

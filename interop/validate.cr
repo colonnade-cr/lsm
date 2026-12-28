@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/querious-lsm"
+require "../src/colonnade-lsm"
 
 module LsmInteropValidator
   extend self
@@ -126,11 +126,11 @@ module LsmInteropValidator
     use_zstd = args[5] == "1"
 
     rng = Random::PCG32.new(seed)
-    compression = use_zstd ? Querious::LSM::Compression::Zstd : Querious::LSM::Compression::None
+    compression = use_zstd ? Colonnade::LSM::Compression::Zstd : Colonnade::LSM::Compression::None
 
     # Aggressive memtable_limit & l0_compaction_trigger force frequent WAL rotations,
     # SSTable flushes, leveled compactions, and MANIFEST/CURRENT atomic swaps.
-    engine = Querious::LSM::Engine.new(
+    engine = Colonnade::LSM::Engine.new(
       lsm_dir,
       memtable_limit: 2_048_i64,
       block_size: 256,
@@ -172,7 +172,7 @@ module LsmInteropValidator
         engine.delete_range(sk.to_slice, ek.to_slice)
         log_sync(ref_file, "COMMIT #{op_id}")
       elsif roll < 88
-        wb = Querious::LSM::WriteBatch.new
+        wb = Colonnade::LSM::WriteBatch.new
         desc_parts = [] of String
         n_items = 2 + rng.rand(4)
         n_items.times do |j|
@@ -230,7 +230,7 @@ module LsmInteropValidator
       inflight_state = st
     end
 
-    engine = Querious::LSM::Engine.new(
+    engine = Colonnade::LSM::Engine.new(
       lsm_dir,
       memtable_limit: 2_048_i64,
       block_size: 256,
@@ -316,7 +316,7 @@ module LsmInteropValidator
     corrupt_dir = File.join(base_dir, "sstable_corrupt")
     Dir.mkdir_p(corrupt_dir)
 
-    engine = Querious::LSM::Engine.new(
+    engine = Colonnade::LSM::Engine.new(
       corrupt_dir,
       memtable_limit: 256_i64 * 1024,
       block_size: 256,
@@ -344,11 +344,11 @@ module LsmInteropValidator
     File.write(sst_path, bad_data)
 
     data_rejected = false
-    reopened = Querious::LSM::Engine.new(corrupt_dir, fsync: true)
+    reopened = Colonnade::LSM::Engine.new(corrupt_dir, fsync: true)
     begin
       begin
         reopened.get("ckey_0000".to_slice)
-      rescue ex : Querious::LSM::CorruptionError
+      rescue ex : Colonnade::LSM::CorruptionError
         data_rejected = true
       end
     ensure
@@ -363,15 +363,15 @@ module LsmInteropValidator
 
     footer_rejected = false
     begin
-      e = Querious::LSM::Engine.new(corrupt_dir, fsync: true)
+      e = Colonnade::LSM::Engine.new(corrupt_dir, fsync: true)
       e.close
-    rescue ex : Querious::LSM::CorruptionError
+    rescue ex : Colonnade::LSM::CorruptionError
       footer_rejected = true
     end
     assert!(footer_rejected, "Corrupted SSTable footer did NOT raise CorruptionError on open!")
 
     # 3. Restore original, corrupt a byte inside the index block -> Engine open MUST raise CorruptionError
-    footer = original_bytes[original_bytes.size - Querious::LSM::SSTable::V2_FOOTER_SIZE, Querious::LSM::SSTable::V2_FOOTER_SIZE]
+    footer = original_bytes[original_bytes.size - Colonnade::LSM::SSTable::V2_FOOTER_SIZE, Colonnade::LSM::SSTable::V2_FOOTER_SIZE]
     idx_off = IO::ByteFormat::LittleEndian.decode(UInt64, footer[0, 8]).to_i32
     bad_idx = original_bytes.dup
     bad_idx[idx_off + 2] ^= 0xFF_u8
@@ -379,16 +379,16 @@ module LsmInteropValidator
 
     idx_rejected = false
     begin
-      e = Querious::LSM::Engine.new(corrupt_dir, fsync: true)
+      e = Colonnade::LSM::Engine.new(corrupt_dir, fsync: true)
       e.close
-    rescue ex : Querious::LSM::CorruptionError
+    rescue ex : Colonnade::LSM::CorruptionError
       idx_rejected = true
     end
     assert!(idx_rejected, "Corrupted SSTable index block did NOT raise CorruptionError on open!")
 
     # 4. Restore original -> Engine reopens cleanly and all 80 keys match
     File.write(sst_path, original_bytes)
-    clean = Querious::LSM::Engine.new(corrupt_dir, fsync: true)
+    clean = Colonnade::LSM::Engine.new(corrupt_dir, fsync: true)
     begin
       assert!(clean.scan.size == 80, "Restored clean SSTable expected 80 keys")
     ensure
@@ -400,9 +400,9 @@ module LsmInteropValidator
 
   def run_controller : Nil
     mode = {% if flag?(:execution_context) %} "execution_context" {% else %} "standard" {% end %}
-    puts "=== Querious::LSM SIGKILL Crash-Recovery & Corruption Validation (#{mode}) ==="
+    puts "=== Colonnade::LSM SIGKILL Crash-Recovery & Corruption Validation (#{mode}) ==="
 
-    tmp_dir = File.tempname("querious_lsm_interop")
+    tmp_dir = File.tempname("colonnade_lsm_interop")
     Dir.mkdir_p(tmp_dir)
     active_child : Process? = nil
 
@@ -481,7 +481,7 @@ module LsmInteropValidator
 
       test_sstable_corruption_detection(tmp_dir)
 
-      puts "=== ALL Querious::LSM interop checks PASSED ==="
+      puts "=== ALL Colonnade::LSM interop checks PASSED ==="
     ensure
       if child = active_child
         child.signal(Signal::KILL) rescue nil

@@ -3,16 +3,16 @@ require "./spec_helper"
 # Helper that synthesizes an exact legacy v1 SSTable file (40-byte footer, no per-block CRC)
 # to test backward-compatible v1 reader and pre-MANIFEST legacy directory recovery.
 private def write_legacy_v1_sstable(path : String, entries : Array({Bytes, Bytes?})) : Nil
-  bloom = Querious::LSM::BloomFilter.new(Math.max(1, entries.size))
+  bloom = Colonnade::LSM::BloomFilter.new(Math.max(1, entries.size))
   entries.each { |k, _| bloom.add(k) }
 
   io = IO::Memory.new
-  io.write(Querious::LSM::SSTable::MAGIC)
-  io.write_bytes(Querious::LSM::SSTable::FORMAT_VERSION_V1, IO::ByteFormat::LittleEndian)
+  io.write(Colonnade::LSM::SSTable::MAGIC)
+  io.write_bytes(Colonnade::LSM::SSTable::FORMAT_VERSION_V1, IO::ByteFormat::LittleEndian)
 
   block_offset = io.pos.to_u64
   entries.each do |k, v|
-    flags = v.nil? ? Querious::LSM::SSTable::FLAG_TOMBSTONE : Querious::LSM::SSTable::FLAG_VALUE
+    flags = v.nil? ? Colonnade::LSM::SSTable::FLAG_TOMBSTONE : Colonnade::LSM::SSTable::FLAG_VALUE
     val = v || Bytes.empty
     io.write_byte(flags)
     io.write_bytes(k.size.to_u32, IO::ByteFormat::LittleEndian)
@@ -39,7 +39,7 @@ private def write_legacy_v1_sstable(path : String, entries : Array({Bytes, Bytes
   io.write(bloom_bytes)
   bloom_size = bloom_bytes.size.to_u32
 
-  footer = Bytes.new(Querious::LSM::SSTable::V1_FOOTER_SIZE)
+  footer = Bytes.new(Colonnade::LSM::SSTable::V1_FOOTER_SIZE)
   IO::ByteFormat::LittleEndian.encode(index_offset, footer[0, 8])
   IO::ByteFormat::LittleEndian.encode(index_size, footer[8, 4])
   IO::ByteFormat::LittleEndian.encode(bloom_offset, footer[12, 8])
@@ -47,7 +47,7 @@ private def write_legacy_v1_sstable(path : String, entries : Array({Bytes, Bytes
   IO::ByteFormat::LittleEndian.encode(entries.size.to_u64, footer[24, 8])
   crc = Digest::CRC32.checksum(footer[0, 32])
   IO::ByteFormat::LittleEndian.encode(crc, footer[32, 4])
-  Querious::LSM::SSTable::MAGIC.copy_to(footer + 36)
+  Colonnade::LSM::SSTable::MAGIC.copy_to(footer + 36)
   io.write(footer)
 
   File.write(path, io.to_slice)
@@ -57,7 +57,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
   describe "Atomic MANIFEST + CURRENT crash recovery & zero resurrection" do
     it "never resurrects deleted keys when orphaned pre-compaction SSTables remain on disk after crash" do
       with_temp_dir do |dir|
-        engine1 = Querious::LSM::Engine.new(dir, memtable_limit: 4096_i64, fsync: true)
+        engine1 = Colonnade::LSM::Engine.new(dir, memtable_limit: 4096_i64, fsync: true)
         engine1.put("k1".to_slice, "v1".to_slice)
         engine1.put("k2".to_slice, "v2_to_delete".to_slice)
         engine1.put("k3".to_slice, "v3".to_slice)
@@ -79,7 +79,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
         File.write(orphan_old_path, sst1_backup)
 
         orphan_uncommitted_path = File.join(dir, "0000000000000099.sst")
-        w = Querious::LSM::SSTableWriter.new(orphan_uncommitted_path)
+        w = Colonnade::LSM::SSTableWriter.new(orphan_uncommitted_path)
         w.add("k2".to_slice, "RESURRECTED_ZOMBIE".to_slice, seq: 999_u64)
         w.finish
 
@@ -88,7 +88,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
         File.write(File.join(dir, "CURRENT.tmp"), "partial")
 
         # Reopen: MUST load ONLY committed MANIFEST tables, clean up orphans, and NOT resurrect k2!
-        engine2 = Querious::LSM::Engine.new(dir, fsync: true)
+        engine2 = Colonnade::LSM::Engine.new(dir, fsync: true)
         begin
           String.new(engine2.get("k1".to_slice).not_nil!).should eq("v1")
           engine2.get("k2".to_slice).should be_nil
@@ -115,13 +115,13 @@ describe "LSM Production Hardening & RocksDB Parity" do
           {"gamma".to_slice, "legacy-g".to_slice},
         ])
 
-        engine = Querious::LSM::Engine.new(dir)
+        engine = Colonnade::LSM::Engine.new(dir)
         begin
           String.new(engine.get("alpha".to_slice).not_nil!).should eq("legacy-a")
           engine.get("beta".to_slice).should be_nil
           String.new(engine.get("gamma".to_slice).not_nil!).should eq("legacy-g")
           # Engine automatically upgraded the directory with CURRENT + MANIFEST
-          Querious::LSM::Manifest.exists?(dir).should be_true
+          Colonnade::LSM::Manifest.exists?(dir).should be_true
         ensure
           engine.close
         end
@@ -133,8 +133,8 @@ describe "LSM Production Hardening & RocksDB Parity" do
         raw[raw.size - 1] ^= 0xFF_u8
         File.write(man_path, raw)
 
-        expect_raises(Querious::LSM::CorruptionError, /CRC32/) do
-          Querious::LSM::Engine.new(dir)
+        expect_raises(Colonnade::LSM::CorruptionError, /CRC32/) do
+          Colonnade::LSM::Engine.new(dir)
         end
       end
     end
@@ -143,13 +143,13 @@ describe "LSM Production Hardening & RocksDB Parity" do
   describe "WAL durability (msync + fsync + real truncation)" do
     it "truncates wal.log to 0 bytes on flush/reset and durably syncs with fsync: true" do
       with_temp_dir do |dir|
-        engine = Querious::LSM::Engine.new(dir, memtable_limit: 4096_i64, fsync: true)
+        engine = Colonnade::LSM::Engine.new(dir, memtable_limit: 4096_i64, fsync: true)
         begin
           engine.put("a".to_slice, "111111".to_slice)
           engine.put("b".to_slice, "222222".to_slice)
           engine.flush
 
-          wal_path = File.join(dir, Querious::LSM::Engine::WAL_FILENAME)
+          wal_path = File.join(dir, Colonnade::LSM::Engine::WAL_FILENAME)
           File.size(wal_path).should eq(0_i64)
         ensure
           engine.close
@@ -162,7 +162,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
     it "detects corrupted data block, index block, and bloom filter via IEEE CRC32" do
       with_temp_dir do |dir|
         path = File.join(dir, "crc_test.sst")
-        w = Querious::LSM::SSTableWriter.new(path, block_size: 128, fsync: true)
+        w = Colonnade::LSM::SSTableWriter.new(path, block_size: 128, fsync: true)
         20.times { |i| w.add(sprintf("k%02d", i).to_slice, "payload-#{i}".to_slice, seq: (i + 1).to_u64) }
         w.finish
 
@@ -173,9 +173,9 @@ describe "LSM Production Hardening & RocksDB Parity" do
         bad_data[20] ^= 0x55_u8
         bad_data_path = File.join(dir, "bad_data.sst")
         File.write(bad_data_path, bad_data)
-        reader = Querious::LSM::SSTableReader.open(bad_data_path)
+        reader = Colonnade::LSM::SSTableReader.open(bad_data_path)
         begin
-          expect_raises(Querious::LSM::CorruptionError, /CRC32/) do
+          expect_raises(Colonnade::LSM::CorruptionError, /CRC32/) do
             reader.get("k00".to_slice)
           end
         ensure
@@ -183,14 +183,14 @@ describe "LSM Production Hardening & RocksDB Parity" do
         end
 
         # 2. Corrupt byte inside footer's index block region
-        footer = orig[orig.size - Querious::LSM::SSTable::V2_FOOTER_SIZE, Querious::LSM::SSTable::V2_FOOTER_SIZE]
+        footer = orig[orig.size - Colonnade::LSM::SSTable::V2_FOOTER_SIZE, Colonnade::LSM::SSTable::V2_FOOTER_SIZE]
         idx_off = IO::ByteFormat::LittleEndian.decode(UInt64, footer[0, 8]).to_i32
         bad_idx = orig.dup
         bad_idx[idx_off + 2] ^= 0xAA_u8
         bad_idx_path = File.join(dir, "bad_idx.sst")
         File.write(bad_idx_path, bad_idx)
-        expect_raises(Querious::LSM::CorruptionError, /index CRC32/) do
-          Querious::LSM::SSTableReader.open(bad_idx_path)
+        expect_raises(Colonnade::LSM::CorruptionError, /index CRC32/) do
+          Colonnade::LSM::SSTableReader.open(bad_idx_path)
         end
 
         # 3. Corrupt byte inside bloom filter block
@@ -199,8 +199,8 @@ describe "LSM Production Hardening & RocksDB Parity" do
         bad_bloom[bloom_off + 1] ^= 0xAA_u8
         bad_bloom_path = File.join(dir, "bad_bloom.sst")
         File.write(bad_bloom_path, bad_bloom)
-        expect_raises(Querious::LSM::CorruptionError, /Bloom filter CRC32/) do
-          Querious::LSM::SSTableReader.open(bad_bloom_path)
+        expect_raises(Colonnade::LSM::CorruptionError, /Bloom filter CRC32/) do
+          Colonnade::LSM::SSTableReader.open(bad_bloom_path)
         end
       end
     end
@@ -210,8 +210,8 @@ describe "LSM Production Hardening & RocksDB Parity" do
         raw_dir = File.join(dir, "raw")
         zstd_dir = File.join(dir, "zstd")
 
-        e_raw = Querious::LSM::Engine.new(raw_dir, memtable_limit: 256_i64 * 1024, compression: Querious::LSM::Compression::None)
-        e_zstd = Querious::LSM::Engine.new(zstd_dir, memtable_limit: 256_i64 * 1024, compression: Querious::LSM::Compression::Zstd)
+        e_raw = Colonnade::LSM::Engine.new(raw_dir, memtable_limit: 256_i64 * 1024, compression: Colonnade::LSM::Compression::None)
+        e_zstd = Colonnade::LSM::Engine.new(zstd_dir, memtable_limit: 256_i64 * 1024, compression: Colonnade::LSM::Compression::Zstd)
         begin
           200.times do |i|
             k = sprintf("metric:%04d", i).to_slice
@@ -232,7 +232,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
         end
 
         # Reopen Zstd-compressed DB and verify every key matches
-        reopened = Querious::LSM::Engine.new(zstd_dir, compression: Querious::LSM::Compression::Zstd)
+        reopened = Colonnade::LSM::Engine.new(zstd_dir, compression: Colonnade::LSM::Compression::Zstd)
         begin
           200.times do |i|
             k = sprintf("metric:%04d", i).to_slice
@@ -247,8 +247,8 @@ describe "LSM Production Hardening & RocksDB Parity" do
 
     it "caches verified blocks in bounded LRU BlockCache with hit/miss/eviction tracking" do
       with_temp_dir do |dir|
-        cache = Querious::LSM::BlockCache.new(capacity_bytes: 512_i64)
-        engine = Querious::LSM::Engine.new(dir, memtable_limit: 64_i64 * 1024, block_size: 128, block_cache: cache)
+        cache = Colonnade::LSM::BlockCache.new(capacity_bytes: 512_i64)
+        engine = Colonnade::LSM::Engine.new(dir, memtable_limit: 64_i64 * 1024, block_size: 128, block_cache: cache)
         begin
           60.times { |i| engine.put(sprintf("key_%03d", i).to_slice, "val_#{i}_padding_bytes".to_slice) }
           engine.flush
@@ -276,7 +276,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
   describe "Leveled Compaction (L0 -> L1 -> L2...) & Streaming K-Way Merge" do
     it "automatically triggers L0 -> L1 -> L2 leveled compaction and preserves exact final state" do
       with_temp_dir do |dir|
-        engine = Querious::LSM::Engine.new(
+        engine = Colonnade::LSM::Engine.new(
           dir,
           memtable_limit: 512_i64,
           block_size: 128,
@@ -330,7 +330,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
         end
 
         # Verify full persistence across reopen
-        reopened = Querious::LSM::Engine.new(dir)
+        reopened = Colonnade::LSM::Engine.new(dir)
         begin
           reopened.scan.map { |k, v| {String.new(k), String.new(v)} }.should eq(expected.to_a.sort_by(&.[0]))
         ensure
@@ -343,7 +343,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
   describe "MVCC Snapshots, Range Tombstones, WriteBatch, and Streaming Forward/Reverse Iterator" do
     it "provides isolated MVCC Snapshots that survive flushes and full compaction" do
       with_temp_dir do |dir|
-        engine = Querious::LSM::Engine.new(dir, memtable_limit: 512_i64, block_size: 128)
+        engine = Colonnade::LSM::Engine.new(dir, memtable_limit: 512_i64, block_size: 128)
         begin
           engine.put("a".to_slice, "v1".to_slice)
           engine.put("b".to_slice, "v1".to_slice)
@@ -386,7 +386,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
           engine.compact
           engine.scan.map { |k, v| {String.new(k), String.new(v)} }.should eq([{"a", "v3"}])
           sst_file = File.join(dir, Dir.children(dir).find(&.ends_with?(".sst")).not_nil!)
-          r = Querious::LSM::SSTableReader.open(sst_file)
+          r = Colonnade::LSM::SSTableReader.open(sst_file)
           begin
             r.entry_count.should eq(1_u64)
             r.range_tombstones.should be_empty
@@ -401,7 +401,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
 
     it "supports durable range tombstones (delete_range) with newer re-inserts across flush, reopen, and compaction" do
       with_temp_dir do |dir|
-        engine = Querious::LSM::Engine.new(dir, memtable_limit: 4096_i64, block_size: 128)
+        engine = Colonnade::LSM::Engine.new(dir, memtable_limit: 4096_i64, block_size: 128)
         begin
           20.times { |i| engine.put(sprintf("k%02d", i).to_slice, "v#{i}".to_slice) }
           engine.flush
@@ -429,7 +429,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
         end
 
         # Reopen from disk -> range tombstone must still suppress k05..k09 & k11..k14!
-        reopened = Querious::LSM::Engine.new(dir)
+        reopened = Colonnade::LSM::Engine.new(dir)
         begin
           expected_keys = (0..4).map { |i| sprintf("k%02d", i) } + ["k10"] + (15..19).map { |i| sprintf("k%02d", i) }
           reopened.scan.map { |k, _| String.new(k) }.should eq(expected_keys)
@@ -446,8 +446,8 @@ describe "LSM Production Hardening & RocksDB Parity" do
 
     it "commits WriteBatch atomically and drops torn WriteBatch WAL records cleanly on recovery" do
       with_temp_dir do |dir|
-        engine1 = Querious::LSM::Engine.new(dir, memtable_limit: 64_i64 * 1024, fsync: true)
-        batch1 = Querious::LSM::WriteBatch.new
+        engine1 = Colonnade::LSM::Engine.new(dir, memtable_limit: 64_i64 * 1024, fsync: true)
+        batch1 = Colonnade::LSM::WriteBatch.new
         batch1.put("k1".to_slice, "1".to_slice)
           .put("k2".to_slice, "2".to_slice)
           .put("k3".to_slice, "3".to_slice)
@@ -462,22 +462,22 @@ describe "LSM Production Hardening & RocksDB Parity" do
         String.new(engine1.get("k4".to_slice).not_nil!).should eq("4")
 
         # Write a second batch, then corrupt its tail in WAL (simulating crash mid-batch)
-        batch2 = Querious::LSM::WriteBatch.new
+        batch2 = Colonnade::LSM::WriteBatch.new
         batch2.put("atomic_a".to_slice, "A".to_slice)
           .put("atomic_b".to_slice, "B".to_slice)
         engine1.write(batch2)
         # Simulate crash without flush: close WAL directly or corrupt last byte of wal.log
-        wal_path = File.join(dir, Querious::LSM::Engine::WAL_FILENAME)
-        wal_logical_len = Querious::LSM::WriteAheadLog.replay(wal_path) { }
+        wal_path = File.join(dir, Colonnade::LSM::Engine::WAL_FILENAME)
+        wal_logical_len = Colonnade::LSM::WriteAheadLog.replay(wal_path) { }
         wal_copy = File.read(wal_path).to_slice[0, wal_logical_len.to_i32].dup
         engine1.close # flushes engine1; we test recovery on a crashed copy dir!
 
         crash_dir = File.join(dir, "crashed")
         Dir.mkdir_p(crash_dir)
         # Truncate last 2 bytes of the second batch WAL record -> CRC fails -> whole batch2 dropped!
-        File.write(File.join(crash_dir, Querious::LSM::Engine::WAL_FILENAME), wal_copy[0, wal_copy.size - 2])
+        File.write(File.join(crash_dir, Colonnade::LSM::Engine::WAL_FILENAME), wal_copy[0, wal_copy.size - 2])
 
-        recovered = Querious::LSM::Engine.new(crash_dir)
+        recovered = Colonnade::LSM::Engine.new(crash_dir)
         begin
           # batch1 recovered completely
           recovered.scan.map { |k, v| {String.new(k), String.new(v)} }.should eq([{"k1", "1"}, {"k4", "4"}])
@@ -492,7 +492,7 @@ describe "LSM Production Hardening & RocksDB Parity" do
 
     it "supports lazy forward/reverse Iterator with seek, seek_for_prev, direction switching, and safe concurrent compaction" do
       with_temp_dir do |dir|
-        engine = Querious::LSM::Engine.new(dir, memtable_limit: 512_i64, block_size: 128)
+        engine = Colonnade::LSM::Engine.new(dir, memtable_limit: 512_i64, block_size: 128)
         begin
           30.times { |i| engine.put(sprintf("k%02d", i).to_slice, "val_#{i}".to_slice) }
           engine.delete("k10".to_slice)
