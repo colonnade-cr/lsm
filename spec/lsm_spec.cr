@@ -1,9 +1,9 @@
 require "./spec_helper"
 
-describe Colonnade::LSM::BloomFilter do
+describe QueryFlow::LSM::BloomFilter do
   it "guarantees zero false negatives and low false-positive rate" do
     n = 2_000
-    bf = Colonnade::LSM::BloomFilter.new(expected_keys: n, bits_per_key: 10)
+    bf = QueryFlow::LSM::BloomFilter.new(expected_keys: n, bits_per_key: 10)
 
     n.times do |i|
       bf.add("key_#{i}".to_slice)
@@ -27,31 +27,31 @@ describe Colonnade::LSM::BloomFilter do
 
   it "round-trips through binary serialization and rejects corrupted headers" do
     keys = (0...250).map { |i| "item-#{i}".to_slice }
-    bf = Colonnade::LSM::BloomFilter.build(keys, bits_per_key: 12)
+    bf = QueryFlow::LSM::BloomFilter.build(keys, bits_per_key: 12)
 
     raw = bf.to_bytes
-    restored = Colonnade::LSM::BloomFilter.from_bytes(raw)
+    restored = QueryFlow::LSM::BloomFilter.from_bytes(raw)
 
     restored.num_bits.should eq(bf.num_bits)
     restored.num_hashes.should eq(bf.num_hashes)
     keys.each { |k| restored.might_contain?(k).should be_true }
 
     expect_raises(::BloomFilter::CorruptionError) do
-      Colonnade::LSM::BloomFilter.from_bytes(Bytes[1, 2, 3])
+      QueryFlow::LSM::BloomFilter.from_bytes(Bytes[1, 2, 3])
     end
 
     # Empty key round-trip
     bf.add(Bytes.empty)
     bf.might_contain?(Bytes.empty).should be_true
-    Colonnade::LSM::BloomFilter.from_bytes(bf.to_bytes).might_contain?(Bytes.empty).should be_true
+    QueryFlow::LSM::BloomFilter.from_bytes(bf.to_bytes).might_contain?(Bytes.empty).should be_true
   end
 end
 
-describe Colonnade::LSM::WriteAheadLog do
+describe QueryFlow::LSM::WriteAheadLog do
   it "appends puts/deletes and replays cleanly" do
     with_temp_dir do |dir|
       wal_path = File.join(dir, "test.wal")
-      wal = Colonnade::LSM::WriteAheadLog.new(wal_path, fsync: true)
+      wal = QueryFlow::LSM::WriteAheadLog.new(wal_path, fsync: true)
       begin
         wal.append_put("k1".to_slice, "v1".to_slice)
         wal.append_put("k2".to_slice, "v2".to_slice)
@@ -60,15 +60,15 @@ describe Colonnade::LSM::WriteAheadLog do
         wal.close
       end
 
-      entries = Colonnade::LSM::WriteAheadLog.replay(wal_path)
+      entries = QueryFlow::LSM::WriteAheadLog.replay(wal_path)
       entries.size.should eq(3)
-      entries[0].op.should eq(Colonnade::LSM::WriteAheadLog::Op::Put)
+      entries[0].op.should eq(QueryFlow::LSM::WriteAheadLog::Op::Put)
       String.new(entries[0].key).should eq("k1")
       String.new(entries[0].value).should eq("v1")
-      entries[1].op.should eq(Colonnade::LSM::WriteAheadLog::Op::Put)
+      entries[1].op.should eq(QueryFlow::LSM::WriteAheadLog::Op::Put)
       String.new(entries[1].key).should eq("k2")
       String.new(entries[1].value).should eq("v2")
-      entries[2].op.should eq(Colonnade::LSM::WriteAheadLog::Op::Delete)
+      entries[2].op.should eq(QueryFlow::LSM::WriteAheadLog::Op::Delete)
       String.new(entries[2].key).should eq("k1")
       entries[2].value.size.should eq(0)
     end
@@ -77,7 +77,7 @@ describe Colonnade::LSM::WriteAheadLog do
   it "gracefully stops at torn or CRC-corrupted tail records and repairs" do
     with_temp_dir do |dir|
       wal_path = File.join(dir, "torn.wal")
-      wal = Colonnade::LSM::WriteAheadLog.new(wal_path)
+      wal = QueryFlow::LSM::WriteAheadLog.new(wal_path)
       wal.append_put("alpha".to_slice, "100".to_slice)
       wal.append_put("beta".to_slice, "200".to_slice)
       good_size = wal.size
@@ -88,14 +88,14 @@ describe Colonnade::LSM::WriteAheadLog do
         f.write(Bytes[1_u8, 10_u8, 0_u8, 0_u8, 0_u8, 5_u8, 0_u8, 0_u8, 0_u8, 65_u8, 66_u8])
       end
 
-      entries = Colonnade::LSM::WriteAheadLog.replay(wal_path, repair: true)
+      entries = QueryFlow::LSM::WriteAheadLog.replay(wal_path, repair: true)
       entries.size.should eq(2)
       String.new(entries[0].key).should eq("alpha")
       String.new(entries[1].key).should eq("beta")
       File.size(wal_path).should eq(good_size)
 
       # Corrupt the CRC of a newly appended record
-      wal2 = Colonnade::LSM::WriteAheadLog.new(wal_path)
+      wal2 = QueryFlow::LSM::WriteAheadLog.new(wal_path)
       wal2.append_put("gamma".to_slice, "300".to_slice)
       wal2.close
 
@@ -103,7 +103,7 @@ describe Colonnade::LSM::WriteAheadLog do
       raw[raw.size - 1] ^= 0xFF_u8
       File.write(wal_path, raw)
 
-      recovered = Colonnade::LSM::WriteAheadLog.replay(wal_path)
+      recovered = QueryFlow::LSM::WriteAheadLog.replay(wal_path)
       recovered.size.should eq(2)
       String.new(recovered[1].key).should eq("beta")
     end
@@ -112,10 +112,10 @@ describe Colonnade::LSM::WriteAheadLog do
   it "supports empty values, truncate, and missing WAL replay" do
     with_temp_dir do |dir|
       missing = File.join(dir, "does_not_exist.wal")
-      Colonnade::LSM::WriteAheadLog.replay(missing).should be_empty
+      QueryFlow::LSM::WriteAheadLog.replay(missing).should be_empty
 
       wal_path = File.join(dir, "trunc.wal")
-      wal = Colonnade::LSM::WriteAheadLog.new(wal_path)
+      wal = QueryFlow::LSM::WriteAheadLog.new(wal_path)
       begin
         wal.append_put("empty_val".to_slice, Bytes.empty)
         wal.size.should be > 0
@@ -126,7 +126,7 @@ describe Colonnade::LSM::WriteAheadLog do
         wal.close
       end
 
-      entries = Colonnade::LSM::WriteAheadLog.replay(wal_path)
+      entries = QueryFlow::LSM::WriteAheadLog.replay(wal_path)
       entries.size.should eq(1)
       String.new(entries[0].key).should eq("after_trunc")
       String.new(entries[0].value).should eq("ok")
@@ -134,11 +134,11 @@ describe Colonnade::LSM::WriteAheadLog do
   end
 end
 
-describe Colonnade::LSM::SSTable do
+describe QueryFlow::LSM::SSTable do
   it "writes multi-block sorted entries with tombstones, Bloom filter, and binary-searched index" do
     with_temp_dir do |dir|
       path = File.join(dir, "0001.sst")
-      writer = Colonnade::LSM::SSTableWriter.new(path, expected_keys: 200, block_size: 128)
+      writer = QueryFlow::LSM::SSTableWriter.new(path, expected_keys: 200, block_size: 128)
       200.times do |i|
         k = sprintf("key_%04d", i).to_slice
         if i % 10 == 0
@@ -149,7 +149,7 @@ describe Colonnade::LSM::SSTable do
       end
       writer.finish
 
-      reader = Colonnade::LSM::SSTableReader.open(path)
+      reader = QueryFlow::LSM::SSTableReader.open(path)
       begin
         reader.entry_count.should eq(200_u64)
         reader.block_count.should be > 5
@@ -186,7 +186,7 @@ describe Colonnade::LSM::SSTable do
   it "rejects out-of-order keys and detects corrupted SSTable footers" do
     with_temp_dir do |dir|
       path = File.join(dir, "ordered.sst")
-      writer = Colonnade::LSM::SSTableWriter.new(path)
+      writer = QueryFlow::LSM::SSTableWriter.new(path)
       writer.add("b".to_slice, "2".to_slice)
       expect_raises(ArgumentError) { writer.add("a".to_slice, "1".to_slice) }
       expect_raises(ArgumentError) { writer.add("b".to_slice, "dup".to_slice) }
@@ -198,18 +198,18 @@ describe Colonnade::LSM::SSTable do
       corrupt_path = File.join(dir, "corrupt.sst")
       File.write(corrupt_path, raw)
 
-      expect_raises(Colonnade::LSM::CorruptionError) do
-        Colonnade::LSM::SSTableReader.open(corrupt_path)
+      expect_raises(QueryFlow::LSM::CorruptionError) do
+        QueryFlow::LSM::SSTableReader.open(corrupt_path)
       end
     end
   end
 end
 
-describe Colonnade::LSM::Engine do
+describe QueryFlow::LSM::Engine do
   it "handles put, get, overwrite, delete, range scan across flushes and compaction" do
     with_temp_dir do |dir|
       # Small memtable_limit triggers multiple automatic flushes -> multiple SSTables
-      engine = Colonnade::LSM::Engine.new(dir, memtable_limit: 512_i64, block_size: 128)
+      engine = QueryFlow::LSM::Engine.new(dir, memtable_limit: 512_i64, block_size: 128)
       begin
         # Batch 1: k000..k039
         40.times do |i|
@@ -254,7 +254,7 @@ describe Colonnade::LSM::Engine do
         sst_files.size.should eq(1)
 
         # Verify the compacted SSTable itself has zero tombstones and exact 32 live keys
-        reader = Colonnade::LSM::SSTableReader.open(File.join(dir, sst_files[0]))
+        reader = QueryFlow::LSM::SSTableReader.open(File.join(dir, sst_files[0]))
         begin
           reader.entry_count.should eq(32_u64)
           raw_entries = reader.scan
@@ -283,7 +283,7 @@ describe Colonnade::LSM::Engine do
   it "recovers durably from WAL + SSTables across restart and ignores torn WAL tail" do
     with_temp_dir do |dir|
       # Session 1: write flushed SSTable data + unflushed WAL data, then simulate crash (no close)
-      engine1 = Colonnade::LSM::Engine.new(dir, memtable_limit: 1024_i64)
+      engine1 = QueryFlow::LSM::Engine.new(dir, memtable_limit: 1024_i64)
       engine1.put("a".to_slice, "1".to_slice)
       engine1.put("b".to_slice, "2".to_slice)
       engine1.put("c".to_slice, "3".to_slice)
@@ -295,13 +295,13 @@ describe Colonnade::LSM::Engine do
       engine1.put("d".to_slice, "4_wal_only".to_slice)
 
       # Append a simulated torn write to wal.log before reopening
-      wal_path = File.join(dir, Colonnade::LSM::Engine::WAL_FILENAME)
+      wal_path = File.join(dir, QueryFlow::LSM::Engine::WAL_FILENAME)
       File.open(wal_path, "ab") do |f|
         f.write(Bytes[1_u8, 20_u8, 0_u8, 0_u8, 0_u8, 20_u8, 0_u8, 0_u8, 0_u8, 99_u8])
       end
 
       # Reopen from disk
-      engine2 = Colonnade::LSM::Engine.new(dir, memtable_limit: 1024_i64)
+      engine2 = QueryFlow::LSM::Engine.new(dir, memtable_limit: 1024_i64)
       begin
         String.new(engine2.get("a".to_slice).not_nil!).should eq("1")
         String.new(engine2.get("b".to_slice).not_nil!).should eq("2_updated")
@@ -322,7 +322,7 @@ describe Colonnade::LSM::Engine do
       end
 
       # Reopen once more after clean close
-      engine3 = Colonnade::LSM::Engine.new(dir)
+      engine3 = QueryFlow::LSM::Engine.new(dir)
       begin
         String.new(engine3.get("e".to_slice).not_nil!).should eq("5")
         engine3.get("c".to_slice).should be_nil
@@ -338,7 +338,7 @@ describe Colonnade::LSM::Engine do
       stale_tmp = File.join(dir, "0000000000000099.sst.tmp")
       File.write(stale_tmp, "partial")
 
-      engine = Colonnade::LSM::Engine.new(dir, memtable_limit: 256_i64)
+      engine = QueryFlow::LSM::Engine.new(dir, memtable_limit: 256_i64)
       begin
         File.exists?(stale_tmp).should be_false
 
@@ -366,12 +366,12 @@ describe Colonnade::LSM::Engine do
         engine.close # Idempotent close
       end
 
-      expect_raises(Colonnade::LSM::Error) { engine.get("anything".to_slice) }
+      expect_raises(QueryFlow::LSM::Error) { engine.get("anything".to_slice) }
     end
   end
 end
 
-describe Colonnade::LSM::LsmTable do
+describe QueryFlow::LSM::LsmTable do
   it "persists rows across reopen, supports batch inserts, and executes SQL SELECT/WHERE/GROUP BY with zero leaks" do
     schema = Arrow::Schema.new([
       Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -383,7 +383,7 @@ describe Colonnade::LSM::LsmTable do
     with_temp_dir do |dir|
       with_checked_pool do |pool|
         # Phase 1: create table, upsert rows, insert a RecordBatch, update & delete, then close
-        table = Colonnade::LSM::LsmTable.open(dir, schema, "id", memtable_limit: 512_i64)
+        table = QueryFlow::LSM::LsmTable.open(dir, schema, "id", memtable_limit: 512_i64)
         begin
           table.upsert([1_i64, "eng", 120.0, true])
           table.upsert([2_i64, "eng", 150.0, true])
@@ -416,10 +416,10 @@ describe Colonnade::LSM::LsmTable do
         end
 
         # Phase 2: reopen from disk and run SQL queries via SessionContext
-        reopened = Colonnade::LSM::LsmTable.open(dir, schema, "id")
+        reopened = QueryFlow::LSM::LsmTable.open(dir, schema, "id")
         begin
-          env = Colonnade::RuntimeEnv.new(memory_pool: pool, default_batch_size: 2)
-          ctx = Colonnade::Session.new(runtime_env: env)
+          env = QueryFlow::RuntimeEnv.new(memory_pool: pool, default_batch_size: 2)
+          ctx = QueryFlow::Session.new(runtime_env: env)
           ctx.register_table("employees", reopened)
 
           # 1. SELECT + WHERE on non-PK column + ORDER BY
@@ -517,7 +517,7 @@ describe Colonnade::LSM::LsmTable do
 
     with_temp_dir do |dir|
       with_checked_pool do |pool|
-        table = Colonnade::LSM::LsmTable.open(dir, schema, "k")
+        table = QueryFlow::LSM::LsmTable.open(dir, schema, "k")
         begin
           ks = Arrow::Int64Array.from_values([10_i64, -50_i64, 0_i64, -1_i64, 999_i64], pool: pool)
           labels = Arrow::Utf8ViewArray.from_values(["ten", "neg50", "zero", "neg1", "skip_me"], pool: pool)
@@ -529,8 +529,8 @@ describe Colonnade::LSM::LsmTable do
             batch.release
           end
 
-          env = Colonnade::RuntimeEnv.new(memory_pool: pool)
-          ctx = Colonnade::Session.new(runtime_env: env)
+          env = QueryFlow::RuntimeEnv.new(memory_pool: pool)
+          ctx = QueryFlow::Session.new(runtime_env: env)
           ctx.register_table("signed_tbl", table)
 
           # Native LSM scan order should already be ascending signed integer order!
@@ -557,12 +557,12 @@ describe Colonnade::LSM::LsmTable do
   end
 end
 
-describe Colonnade::LSM::LsmStateStore do
-  it "implements Colonnade::StateStore with durable checkpoint save, restore, list, and prune across reopen" do
+describe QueryFlow::LSM::LsmStateStore do
+  it "implements QueryFlow::StateStore with durable checkpoint save, restore, list, and prune across reopen" do
     with_temp_dir do |dir|
-      store = Colonnade::LSM::LsmStateStore.new(dir, memtable_limit: 512_i64)
-      # Verify interface conformance to Colonnade::StateStore
-      iface : Colonnade::StateStore = store
+      store = QueryFlow::LSM::LsmStateStore.new(dir, memtable_limit: 512_i64)
+      # Verify interface conformance to QueryFlow::StateStore
+      iface : QueryFlow::StateStore = store
       begin
         iface.latest_epoch.should be_nil
 
@@ -585,7 +585,7 @@ describe Colonnade::LSM::LsmStateStore do
       end
 
       # Reopen from disk and verify full durability
-      reopened = Colonnade::LSM::LsmStateStore.new(dir)
+      reopened = QueryFlow::LSM::LsmStateStore.new(dir)
       begin
         reopened.latest_epoch.should eq(2_u64)
         reopened.committed_epochs.should eq([1_u64, 2_u64])
@@ -604,7 +604,7 @@ describe Colonnade::LSM::LsmStateStore do
         reopened.close
       end
 
-      final_store = Colonnade::LSM::LsmStateStore.new(dir)
+      final_store = QueryFlow::LSM::LsmStateStore.new(dir)
       begin
         final_store.latest_epoch.should eq(2_u64)
         final_store.committed_epochs.should eq([2_u64])
@@ -618,7 +618,7 @@ describe Colonnade::LSM::LsmStateStore do
 
   it "handles operator IDs with delimiters/unicode and snapshot overwrites" do
     with_temp_dir do |dir|
-      store = Colonnade::LSM::LsmStateStore.new(dir)
+      store = QueryFlow::LSM::LsmStateStore.new(dir)
       begin
         op_id = "pipeline:window/agg_λ"
         store.put(10_u64, op_id, 3, "v1".to_slice)

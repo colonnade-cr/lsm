@@ -1,6 +1,6 @@
 require "json"
 require "file_utils"
-require "../src/colonnade-lsm"
+require "../src/queryflow-lsm"
 
 struct BenchResult
   include JSON::Serializable
@@ -121,8 +121,8 @@ begin
   samples = Array(Float64).new(iterations)
 
   (warmup + iterations).times do |run_idx|
-    dir = File.tempname("colonnade_lsm_bench_put")
-    engine = Colonnade::LSM::Engine.new(dir, memtable_limit: 2_i64 * 1024 * 1024, fsync: false)
+    dir = File.tempname("queryflow_lsm_bench_put")
+    engine = QueryFlow::LSM::Engine.new(dir, memtable_limit: 2_i64 * 1024 * 1024, fsync: false)
     begin
       t0 = Time.instant
       num_keys.times do |i|
@@ -141,8 +141,8 @@ begin
 end
 
 # --- 2 & 3. lsm_point_get_50k & lsm_range_scan_10k ---
-read_dir = File.tempname("colonnade_lsm_bench_read")
-read_engine = Colonnade::LSM::Engine.new(read_dir, memtable_limit: 2_i64 * 1024 * 1024, fsync: false)
+read_dir = File.tempname("queryflow_lsm_bench_read")
+read_engine = QueryFlow::LSM::Engine.new(read_dir, memtable_limit: 2_i64 * 1024 * 1024, fsync: false)
 begin
   # Populate 50k keys -> spans multiple flushed SSTables + active MemTable
   num_keys.times do |i|
@@ -183,4 +183,4 @@ ensure
 end
 
 raise "Unexpected sink" if sink == -1_i64
-emit_report(BenchReport.new("colonnade-lsm", results), json_mode)
+emit_report(BenchReport.new("queryflow-lsm", results), json_mode)
