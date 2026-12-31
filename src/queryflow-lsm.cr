@@ -1,22 +1,22 @@
 require "lsm"
-require "colonnade-engine"
+require "queryflow-engine"
 
-module Colonnade
+module QueryFlow
   # Embedded Log-Structured Merge-Tree (LSM) storage engine (re-exported from
-  # `algo-cr/lsm`) together with Colonnade SQL (`LsmTable`, `LsmScanExec`) and
+  # `algo-cr/lsm`) together with QueryFlow SQL (`LsmTable`, `LsmScanExec`) and
   # durable streaming checkpoint (`LsmStateStore`) adapters.
   #
   # ```
-  # require "colonnade-lsm"
+  # require "queryflow-lsm"
   #
   # schema = Arrow::Schema.new([
   #   Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
   #   Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
   # ])
-  # table = Colonnade::LSM::LsmTable.open("/tmp/users-lsm", schema, primary_key: "id")
+  # table = QueryFlow::LSM::LsmTable.open("/tmp/users-lsm", schema, primary_key: "id")
   # table.upsert({1_i64, "alice"})
   #
-  # session = Colonnade::Session.new
+  # session = QueryFlow::Session.new
   # session.register_table("users", table)
   # batches = session.collect(session.sql("SELECT id, name FROM users WHERE id = 1"))
   # batches.each(&.release)
@@ -65,7 +65,7 @@ module Colonnade
     # Lexicographically compares two unsigned byte slices `a` and `b`, returning `< 0`, `0`, or `> 0`.
     #
     # ```
-    # Colonnade::LSM.compare_bytes("a".to_slice, "b".to_slice) # => -1
+    # QueryFlow::LSM.compare_bytes("a".to_slice, "b".to_slice) # => -1
     # ```
     @[AlwaysInline]
     def self.compare_bytes(a : Bytes, b : Bytes) : Int32
@@ -76,7 +76,7 @@ module Colonnade
     # or returns `nil` if `prefix` consists solely of `0xFF` bytes.
     #
     # ```
-    # Colonnade::LSM.prefix_upper_bound("user:".to_slice) # => Bytes[117, 115, 101, 114, 59]
+    # QueryFlow::LSM.prefix_upper_bound("user:".to_slice) # => Bytes[117, 115, 101, 114, 59]
     # ```
     def self.prefix_upper_bound(prefix : Bytes) : Bytes?
       ::Lsm.prefix_upper_bound(prefix)
@@ -89,4 +89,4 @@ module Colonnade
   end
 end
 
-require "./colonnade/lsm/lsm_table"
+require "./queryflow/lsm/lsm_table"

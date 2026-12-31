@@ -1,4 +1,4 @@
-name: colonnade-lsm
+name: queryflow-lsm
 version: 0.1.0
 
 authors:
@@ -6,7 +6,7 @@ authors:
 
 description: |
   Embedded pure-Crystal Write-Ahead Log (WAL) + Log-Structured Merge-Tree (LSM)
-  storage engine, SQL-queryable LsmTable, and durable LsmStateStore for Colonnade.
+  storage engine, SQL-queryable LsmTable, and durable LsmStateStore for QueryFlow.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -15,6 +15,6 @@ dependencies:
   lsm:
     github: algo-cr/lsm
     version: ~> 1.0.0
-  colonnade-engine:
-    github: colonnade-cr/engine
+  queryflow-engine:
+    github: queryflow-cr/engine
     branch: main
