@@ -294,6 +294,34 @@ module QueryFlow
         new(schema, primary_key, engine)
       end
 
+      # Scoped block form of `.open`: opens an `LsmTable`, yields it to the block,
+      # and guarantees `#close` when the block exits.
+      def self.open(
+        dir : String,
+        schema : Arrow::Schema,
+        primary_key : String,
+        memtable_limit : Int64 = Engine::DEFAULT_MEMTABLE_LIMIT,
+        block_size : Int32 = SSTable::DEFAULT_BLOCK_SIZE,
+        bits_per_key : Int32 = BloomFilter::DEFAULT_BITS_PER_KEY,
+        fsync : Bool = false,
+        & : LsmTable -> U
+      ) : U forall U
+        table = open(
+          dir: dir,
+          schema: schema,
+          primary_key: primary_key,
+          memtable_limit: memtable_limit,
+          block_size: block_size,
+          bits_per_key: bits_per_key,
+          fsync: fsync,
+        )
+        begin
+          yield table
+        ensure
+          table.close
+        end
+      end
+
       # Wraps an existing `LSM::Engine` with `schema` and `primary_key`.
       def initialize(
         @schema : Arrow::Schema,
